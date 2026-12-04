@@ -17,6 +17,7 @@ package com.volcengine.veadk.model;
 
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.core.type.TypeReference;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import com.google.adk.models.BaseLlm;
 import com.google.adk.models.BaseLlmConnection;
 import com.google.adk.models.LlmRequest;
@@ -38,6 +39,7 @@ import com.volcengine.ark.runtime.model.completion.chat.ChatMessage;
 import com.volcengine.ark.runtime.model.completion.chat.ChatMessageRole;
 import com.volcengine.ark.runtime.model.completion.chat.ChatTool;
 import com.volcengine.ark.runtime.model.completion.chat.ChatToolCall;
+import com.volcengine.ark.runtime.service.ArkApi;
 import com.volcengine.ark.runtime.service.ArkService;
 import com.volcengine.veadk.utils.JSONUtil;
 import io.reactivex.rxjava3.core.Flowable;
@@ -52,6 +54,7 @@ import java.util.stream.Collectors;
 import java.util.stream.Stream;
 import okhttp3.ConnectionPool;
 import okhttp3.Dispatcher;
+import okhttp3.OkHttpClient;
 import org.apache.commons.lang3.StringUtils;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -67,6 +70,9 @@ public final class ArkLlm extends BaseLlm implements AutoCloseable {
     private static final Logger log = LoggerFactory.getLogger(ArkLlm.class);
 
     private final ArkService arkService;
+    private final OkHttpClient httpClient;
+    private final ObjectMapper arkMapper = ArkService.defaultObjectMapper();
+    private final String apiBase;
     private final Dispatcher dispatcher;
     private final ConnectionPool connectionPool;
     private final ArkLlmConfig config;
@@ -85,9 +91,12 @@ public final class ArkLlm extends BaseLlm implements AutoCloseable {
     public ArkLlm(ArkLlmConfig config) {
         super(Objects.requireNonNull(config, "config must be set.").getModelName());
         this.config = config;
+        this.apiBase =
+                config.getApiBase().endsWith("/") ? config.getApiBase() : config.getApiBase() + "/";
         this.dispatcher = new Dispatcher();
         this.connectionPool = new ConnectionPool(5, 1, TimeUnit.SECONDS);
-        this.arkService = observedServiceFactory.create(config, dispatcher, connectionPool);
+        this.httpClient = observedServiceFactory.client(config, dispatcher, connectionPool);
+        this.arkService = createService(httpClient);
         if (StringUtils.isNotBlank(config.getThinking())) {
             this.thinking =
                     new ChatCompletionRequest.ChatCompletionRequestThinking(config.getThinking());
@@ -120,23 +129,68 @@ public final class ArkLlm extends BaseLlm implements AutoCloseable {
     @Override
     public Flowable<LlmResponse> generateContent(LlmRequest llmRequest, boolean stream) {
         if (config.getApi() == ArkLlmConfig.Api.RESPONSES) {
-            return new ArkResponsesAdapter(arkService, config).generate(llmRequest, stream);
+            return new ArkResponsesAdapter(attempt -> serviceForAttempt(attempt, false), config)
+                    .generate(llmRequest, stream);
         }
-        // Convert ADK request to Ark request format
-        ChatCompletionRequest arkRequest = toArkRequest(llmRequest);
-        if (stream) {
-            arkRequest.setStreamOptions(
-                    ChatCompletionRequest.ChatCompletionRequestStreamOptions.of(true));
-            log.debug(
-                    "Sending streaming generateContent request to model {}", arkRequest.getModel());
-            // Handle streaming response
-            return generateContentStreaming(arkRequest);
-        } else {
-            log.debug("Sending generateContent request to model {}", arkRequest.getModel());
-            // Handle non-streaming response
-            return Flowable.fromCallable(() -> arkService.createChatCompletion(arkRequest))
-                    .map(this::toLlmResponse);
-        }
+        // Preserve eager request validation while keeping SDK-mutated requests per subscription.
+        ChatCompletionRequest template = toArkRequest(llmRequest);
+        return ModelResponseId.trace(
+                () -> {
+                    ModelResponseId.Attempt attempt = ModelResponseId.beginAttempt();
+                    ArkService service = serviceForAttempt(attempt, true);
+                    // The SDK mutates stream options, so requests must not be shared by
+                    // subscriptions.
+                    ChatCompletionRequest arkRequest = copyChatRequest(template);
+                    if (stream) {
+                        arkRequest.setStreamOptions(
+                                ChatCompletionRequest.ChatCompletionRequestStreamOptions.of(true));
+                        log.debug(
+                                "Sending streaming generateContent request to model {}",
+                                arkRequest.getModel());
+                        return generateContentStreaming(arkRequest, service, attempt);
+                    }
+                    log.debug("Sending generateContent request to model {}", arkRequest.getModel());
+                    return Flowable.fromCallable(() -> service.createChatCompletion(arkRequest))
+                            .doOnNext(raw -> attempt.body(raw.getId()))
+                            .map(this::toLlmResponse);
+                });
+    }
+
+    private static ChatCompletionRequest copyChatRequest(ChatCompletionRequest template) {
+        // Copy the fields mapped by toArkRequest. The SDK mutates only the request envelope;
+        // keep messages, tools and structured output intact rather than round-tripping JSON.
+        return ChatCompletionRequest.builder()
+                .model(template.getModel())
+                .messages(template.getMessages())
+                .temperature(template.getTemperature())
+                .topP(template.getTopP())
+                .maxTokens(template.getMaxTokens())
+                .responseFormat(template.getResponseFormat())
+                .thinking(template.getThinking())
+                .tools(template.getTools())
+                .build();
+    }
+
+    private ArkService createService(OkHttpClient client) {
+        return new ArkService(
+                ArkService.defaultRetrofit(client, arkMapper, apiBase, null).create(ArkApi.class),
+                dispatcher.executorService());
+    }
+
+    private ArkService serviceForAttempt(ModelResponseId.Attempt attempt, boolean chat) {
+        if (!attempt.recording()) return arkService;
+        OkHttpClient client =
+                httpClient
+                        .newBuilder()
+                        .addInterceptor(
+                                chain -> {
+                                    attempt.reset();
+                                    okhttp3.Response response = chain.proceed(chain.request());
+                                    if (chat) attempt.header(response.header("x-request-id"));
+                                    return response;
+                                })
+                        .build();
+        return createService(client);
     }
 
     /**
@@ -144,7 +198,8 @@ public final class ArkLlm extends BaseLlm implements AutoCloseable {
      * @param request The Ark completion request
      * @return Flowable of LlmResponse objects
      */
-    private Flowable<LlmResponse> generateContentStreaming(ChatCompletionRequest request) {
+    private Flowable<LlmResponse> generateContentStreaming(
+            ChatCompletionRequest request, ArkService service, ModelResponseId.Attempt attempt) {
         return Flowable.defer(
                 () -> {
                     ChatCompletionRequest arkRequest = copyStreamingRequest(request);
@@ -160,15 +215,16 @@ public final class ArkLlm extends BaseLlm implements AutoCloseable {
                                     () ->
                                             Flowable.fromPublisher(
                                                     observationKey == null
-                                                            ? arkService.streamChatCompletion(
+                                                            ? service.streamChatCompletion(
                                                                     arkRequest)
-                                                            : arkService.streamChatCompletion(
+                                                            : service.streamChatCompletion(
                                                                     arkRequest,
                                                                     Map.of(
                                                                             ArkObservedServiceFactory
                                                                                     .HEADER,
                                                                             observationKey))))
                             .doOnNext(observation::observe)
+                            .doOnNext(chunk -> attempt.body(chunk.getId()))
                             .concatMap(
                                     chunk -> {
                                         if (chunk.getUsage() != null) {
