@@ -29,11 +29,6 @@ import com.google.genai.types.FunctionDeclaration;
 import com.google.genai.types.GenerateContentResponseUsageMetadata;
 import com.google.genai.types.Part;
 import com.google.genai.types.Schema;
-import com.volcengine.ark.runtime.interceptor.AuthenticationInterceptor;
-import com.volcengine.ark.runtime.interceptor.BatchInterceptor;
-import com.volcengine.ark.runtime.interceptor.EncryptionInterceptor;
-import com.volcengine.ark.runtime.interceptor.RequestIdInterceptor;
-import com.volcengine.ark.runtime.interceptor.RetryInterceptor;
 import com.volcengine.ark.runtime.model.Usage;
 import com.volcengine.ark.runtime.model.completion.chat.ChatCompletionChunk;
 import com.volcengine.ark.runtime.model.completion.chat.ChatCompletionRequest;
@@ -45,7 +40,6 @@ import com.volcengine.ark.runtime.model.completion.chat.ChatMessageRole;
 import com.volcengine.ark.runtime.model.completion.chat.ChatTool;
 import com.volcengine.ark.runtime.model.completion.chat.ChatToolCall;
 import com.volcengine.ark.runtime.service.ArkApi;
-import com.volcengine.ark.runtime.service.ArkBaseService;
 import com.volcengine.ark.runtime.service.ArkService;
 import com.volcengine.veadk.utils.JSONUtil;
 import io.reactivex.rxjava3.core.Flowable;
@@ -82,6 +76,8 @@ public final class ArkLlm extends BaseLlm implements AutoCloseable {
     private final Dispatcher dispatcher;
     private final ConnectionPool connectionPool;
     private final ArkLlmConfig config;
+    private final ArkObservedServiceFactory observedServiceFactory =
+            new ArkObservedServiceFactory();
     private ChatCompletionRequest.ChatCompletionRequestThinking thinking = null;
 
     public ArkLlm(String modelName) {
@@ -99,22 +95,7 @@ public final class ArkLlm extends BaseLlm implements AutoCloseable {
                 config.getApiBase().endsWith("/") ? config.getApiBase() : config.getApiBase() + "/";
         this.dispatcher = new Dispatcher();
         this.connectionPool = new ConnectionPool(5, 1, TimeUnit.SECONDS);
-        // Match ArkService.Builder defaults, including encryption, batch routing and timeouts.
-        this.httpClient =
-                new OkHttpClient.Builder()
-                        .addInterceptor(new AuthenticationInterceptor(config.getApiKey()))
-                        .addInterceptor(new EncryptionInterceptor(config.getApiKey(), apiBase))
-                        .addInterceptor(new RequestIdInterceptor())
-                        .addInterceptor(new RetryInterceptor(ArkBaseService.DEFAULT_RETRY_TIMES))
-                        .addInterceptor(new BatchInterceptor())
-                        .dispatcher(dispatcher)
-                        .connectionPool(connectionPool)
-                        .readTimeout(
-                                ArkBaseService.DEFAULT_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS)
-                        .callTimeout(
-                                ArkBaseService.DEFAULT_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS)
-                        .connectTimeout(ArkBaseService.DEFAULT_CONNECT_TIMEOUT)
-                        .build();
+        this.httpClient = observedServiceFactory.client(config, dispatcher, connectionPool);
         this.arkService = createService(httpClient);
         if (StringUtils.isNotBlank(config.getThinking())) {
             this.thinking =
@@ -214,19 +195,35 @@ public final class ArkLlm extends BaseLlm implements AutoCloseable {
 
     /**
      * Handle streaming content generation
-     * @param arkRequest The Ark completion request
+     * @param request The Ark completion request
      * @return Flowable of LlmResponse objects
      */
     private Flowable<LlmResponse> generateContentStreaming(
-            ChatCompletionRequest arkRequest, ArkService service, ModelResponseId.Attempt attempt) {
+            ChatCompletionRequest request, ArkService service, ModelResponseId.Attempt attempt) {
         return Flowable.defer(
                 () -> {
+                    ChatCompletionRequest arkRequest = copyStreamingRequest(request);
+                    ArkStreamingObservation observation =
+                            new ArkStreamingObservation(arkRequest.getModel());
+                    String observationKey = observedServiceFactory.register(observation);
                     StringBuilder accumulatedText = new StringBuilder();
                     StringBuilder partialText = new StringBuilder();
                     Map<Integer, ChatToolCall> toolCalls = new TreeMap<>();
                     Usage[] usage = {null};
                     boolean[] finished = {false};
-                    return Flowable.fromPublisher(service.streamChatCompletion(arkRequest))
+                    return Flowable.defer(
+                                    () ->
+                                            Flowable.fromPublisher(
+                                                    observationKey == null
+                                                            ? service.streamChatCompletion(
+                                                                    arkRequest)
+                                                            : service.streamChatCompletion(
+                                                                    arkRequest,
+                                                                    Map.of(
+                                                                            ArkObservedServiceFactory
+                                                                                    .HEADER,
+                                                                            observationKey))))
+                            .doOnNext(observation::observe)
                             .doOnNext(chunk -> attempt.body(chunk.getId()))
                             .concatMap(
                                     chunk -> {
@@ -262,8 +259,30 @@ public final class ArkLlm extends BaseLlm implements AutoCloseable {
                                                                 accumulatedText.toString(),
                                                                 new ArrayList<>(toolCalls.values()),
                                                                 usage[0]));
-                                            }));
+                                            }))
+                            .doOnComplete(observation::complete)
+                            .doOnError(ignored -> observation.invalidate())
+                            .doOnCancel(observation::invalidate)
+                            .doFinally(() -> observedServiceFactory.forget(observationKey));
                 });
+    }
+
+    private ChatCompletionRequest copyStreamingRequest(ChatCompletionRequest source) {
+        // Copy the fields populated by toArkRequest without rerunning tool declarations or
+        // serializing prompt content. ArkService mutates only the request's stream flag.
+        ChatCompletionRequest copy =
+                ChatCompletionRequest.builder()
+                        .model(source.getModel())
+                        .messages(source.getMessages())
+                        .build();
+        copy.setTemperature(source.getTemperature());
+        copy.setTopP(source.getTopP());
+        copy.setMaxTokens(source.getMaxTokens());
+        copy.setResponseFormat(source.getResponseFormat());
+        copy.setThinking(source.getThinking());
+        copy.setTools(source.getTools());
+        copy.setStreamOptions(source.getStreamOptions());
+        return copy;
     }
 
     /**

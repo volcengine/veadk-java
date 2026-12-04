@@ -19,6 +19,8 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.mockStatic;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import com.google.adk.models.BaseLlm;
@@ -33,6 +35,7 @@ import com.volcengine.ark.runtime.model.responses.event.response.ResponseCreated
 import com.volcengine.ark.runtime.model.responses.event.response.ResponseFailedEvent;
 import com.volcengine.ark.runtime.model.responses.response.ResponseObject;
 import com.volcengine.ark.runtime.service.ArkService;
+import com.volcengine.veadk.trace.StreamingTpotRecorder;
 import io.opentelemetry.api.common.AttributeKey;
 import io.opentelemetry.api.trace.Span;
 import io.opentelemetry.api.trace.Tracer;
@@ -231,6 +234,33 @@ class ModelResponseIdTest {
     }
 
     private record Wire(int status, String header, String body, boolean stream) {}
+
+    @Test
+    void streamingResponseIdAndTpotSurviveTogether() {
+        String payload =
+                ArkObservedServiceFactoryTest.stream()
+                        .replace("data: {", "data: {\"id\":\"body-id\",");
+        replies.add(new Wire(200, "header-id", payload, true));
+        StreamingTpotRecorder recorder = mock(StreamingTpotRecorder.class);
+        Span owner = tracer.spanBuilder("call_llm").startSpan();
+        try (var telemetry = mockStatic(StreamingTpotRecorder.class);
+                ArkLlm model = ark()) {
+            telemetry.when(() -> StreamingTpotRecorder.start("fixture-model")).thenReturn(recorder);
+            List<LlmResponse> output = owned(owner, model, true).toList().blockingGet();
+            assertThat(
+                            output.get(output.size() - 1)
+                                    .content()
+                                    .orElseThrow()
+                                    .parts()
+                                    .orElseThrow()
+                                    .get(0)
+                                    .text())
+                    .contains("ab");
+            assertThat(id(owner)).isEqualTo("header-id");
+            verify(recorder, org.mockito.Mockito.timeout(5000))
+                    .finish(org.mockito.ArgumentMatchers.anyDouble());
+        }
+    }
 
     @Test
     void arkHeaderPriorityAndBodyProvenanceInBothModes() {
