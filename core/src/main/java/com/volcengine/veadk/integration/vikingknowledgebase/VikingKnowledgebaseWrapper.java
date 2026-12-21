@@ -322,8 +322,16 @@ public class VikingKnowledgebaseWrapper extends BaseServiceImpl {
             }
             JsonNode resultList = rootNode.path("data").path("result_list");
 
+            // Jackson returns a missing node for an empty body. Preserve the empty list for
+            // callers, but do not report malformed responses as successful zero-hit searches.
+            if (!rootNode.isObject()
+                    || (!resultList.isMissingNode()
+                            && !resultList.isNull()
+                            && !resultList.isArray())) {
+                observation.failed("VikingInvalidResponse");
+            }
             List<KnowledgebaseEntry> entries = new ArrayList<>();
-            if (!resultList.isMissingNode() && !resultList.isNull() && resultList.isArray()) {
+            if (resultList.isArray()) {
                 for (JsonNode result : resultList) {
                     String content = result.path("content").asText("");
                     JsonNode docMetaRawStr = result.path("doc_info").path("doc_meta");

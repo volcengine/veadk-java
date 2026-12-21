@@ -341,35 +341,27 @@ export MODEL_AGENT_API_KEY="<your-ark-api-key>"
 
 通过 `KnowledgeBase.search`、`searchAsync` 或 `searchKnowledgebase` 记录外层 Span。
 创建 `Single` 时不发起检索，每次订阅（包括重试）按实际执行单独计量。
-调度线程没有当前 Span 时，可继承组装检索时调用方的 Span。
+调度线程没有当前 Span 时，可继承组装检索时调用方的 Span。订阅方保留自己的 Baggage。
 取消订阅时结束观测，即使阻塞请求稍后才返回。
 
 成功时记录 `veadk.retrieval.result_count`，包括零命中。失败时记录 `error.type`，省略命中数和预览。
-现有 API 返回空列表的已知 Viking 错误也按失败记录。Viking 保持元数据的 `Map<String, String>` 类型，
+现有 API 返回空列表的已知 Viking 错误也按失败记录。响应体为空、根节点不是对象，或
+`result_list` 非空值（非 null）且不是数组时，记录 `VikingInvalidResponse`，返回的列表保持不变。
+Viking 保持元数据的 `Map<String, String>` 类型，
 根据 `point_id` 和原始分数补入缺失的 `id` 和 `score`，包括零分。已有元数据优先。
 可解析为有效数字的分数在文档预览中以数值表示。
 
 ### 正文与隐私
 
-默认关闭预览。设置 `OBSERVABILITY_OPENTELEMETRY_TRACE_CONTENT=true` 可开启两层预览。
-设置 `ADK_CAPTURE_MESSAGE_CONTENT_IN_SPANS=false` 会同时关闭两层预览与 ADK 消息采集。
-如果只关闭 VeADK 预览，已有的 ADK 工具和模型 Span 仍可能包含查询和结果。
+两层埋点沿用 ADK 的消息采集开关。启用追踪后，成功的检索默认包含查询和结果预览。
+在启动 JVM 前设置 `ADK_CAPTURE_MESSAGE_CONTENT_IN_SPANS=false`，可同时关闭检索预览
+和 ADK 工具及模型的消息正文采集。耗时指标和成功检索的命中数仍会保留。
 
 `gen_ai.retrieval.query.text` 最多保留 1,024 个字符。`gen_ai.retrieval.documents` 为 JSON 字符串，
 最多包含 20 条命中，正文合计最多 1,024 个字符。超过 256 个字符的标识符会被省略。
 `veadk.knowledge.viking.request` 和 `veadk.knowledge.viking.response` 记录有长度限制的 JSON 摘要。
 关闭预览后，客户端直方图仍包含集合名（`gen_ai.knowledge.collection`）。
 请避免在集合名中使用敏感信息，或在导出前通过指标视图过滤这个维度。
-
-### Viking 专用探针
-
-VeADK 默认采集客户端遥测。若已有 Viking 专用探针采集搜索请求，请设置
-`-Dveadk.viking.knowledge.probe=ACTIVE`，或在当前 OpenTelemetry 上下文中将
-`VikingKnowledgeProbe.ACTIVE` 写入 `VikingKnowledgeProbe.KEY`。
-仅当探针会在 `VikingKnowledgeProbe.isSuppressed()` 返回 true 时跳过两种信号，
-才可使用 `SUPPORTS_LOCAL_SUPPRESSION`。VeADK 仅在当前 SDK 通过 `OpenTelemetry.initOpenTelemetry`
-同时注册了 Span 导出器和指标读取器时接管。使用外部配置的提供方时，由探针保留两种信号的采集。
-链路未采样时仍可记录耗时。通用 HTTP 埋点无需特殊处理。
 
 ## 运行项目示例
 

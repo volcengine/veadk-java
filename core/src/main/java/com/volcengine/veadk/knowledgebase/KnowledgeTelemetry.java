@@ -6,7 +6,6 @@ import com.volcengine.veadk.Version;
 import com.volcengine.veadk.knowledgebase.backends.BaseKnowledgebaseBackend;
 import com.volcengine.veadk.knowledgebase.backends.opensearch.OpensearchKnowledgebaseBackend;
 import com.volcengine.veadk.knowledgebase.backends.viking.VikingKnowledgebaseBackend;
-import com.volcengine.veadk.trace.OpenTelemetry;
 import io.opentelemetry.api.GlobalOpenTelemetry;
 import io.opentelemetry.api.common.Attributes;
 import io.opentelemetry.api.metrics.DoubleHistogram;
@@ -85,68 +84,47 @@ public final class KnowledgeTelemetry implements AutoCloseable {
         this.query = query;
         this.topK = topK;
         context = parent;
-        var probe = client ? VikingKnowledgeProbe.current(parent) : null;
         var telemetry = GlobalOpenTelemetry.getOrNoop();
-        if (probe == VikingKnowledgeProbe.SUPPORTS_LOCAL_SUPPRESSION
-                && !OpenTelemetry.hasTraceAndMetricExporters(telemetry)) {
-            probe = VikingKnowledgeProbe.ACTIVE;
-        }
-        // A nested request must be able to fall back even inside a suppressed outer call.
-        if (client && Boolean.TRUE.equals(parent.get(VikingKnowledgeProbe.SUPPRESSED))) {
-            context = parent.with(VikingKnowledgeProbe.SUPPRESSED, false);
-        }
-        if (probe != VikingKnowledgeProbe.ACTIVE) {
-            try {
-                var meter =
-                        telemetry
-                                .meterBuilder(SCOPE)
-                                .setInstrumentationVersion(Version.JAVA_VEADK_VERSION)
-                                .build();
-                histogram =
-                        meter.histogramBuilder(
-                                        client
-                                                ? "knowledge.client.operation.duration"
-                                                : "gen_ai.retrieval.duration")
-                                .setUnit("s")
-                                .setExplicitBucketBoundariesAdvice(
-                                        client ? CLIENT_BUCKETS : RETRIEVAL_BUCKETS)
-                                .build();
-                if (!histogram.isEnabled()) histogram = null;
-            } catch (RuntimeException ignored) {
-                histogram = null;
-            }
-            if (probe == null || histogram != null) {
-                try {
-                    var tracer = telemetry.getTracer(SCOPE, Version.JAVA_VEADK_VERSION);
-                    if (tracer.isEnabled()) {
-                        Span child =
-                                tracer.spanBuilder(client ? CLIENT : "retrieval")
-                                        .setSpanKind(client ? SpanKind.CLIENT : SpanKind.INTERNAL)
-                                        .setParent(context)
-                                        .setAllAttributes(initial)
-                                        .startSpan();
-                        // Unsampled spans still carry a distinct valid context and own metrics.
-                        if (child.getSpanContext().isValid()
-                                && !child.getSpanContext()
-                                        .equals(Span.fromContext(context).getSpanContext())) {
-                            span = child;
-                            context = context.with(span);
-                        }
-                    }
-                } catch (RuntimeException ignored) {
-                    // A trace failure leaves independent duration recording available.
-                }
-            }
-            if (probe != null) {
-                if (span == Span.getInvalid()) histogram = null;
-                else context = context.with(VikingKnowledgeProbe.SUPPRESSED, true);
-            }
+        try {
+            var meter =
+                    telemetry
+                            .meterBuilder(SCOPE)
+                            .setInstrumentationVersion(Version.JAVA_VEADK_VERSION)
+                            .build();
+            histogram =
+                    meter.histogramBuilder(
+                                    client
+                                            ? "knowledge.client.operation.duration"
+                                            : "gen_ai.retrieval.duration")
+                            .setUnit("s")
+                            .setExplicitBucketBoundariesAdvice(
+                                    client ? CLIENT_BUCKETS : RETRIEVAL_BUCKETS)
+                            .build();
+            if (!histogram.isEnabled()) histogram = null;
+        } catch (RuntimeException ignored) {
+            histogram = null;
         }
         try {
-            scope = context.makeCurrent();
+            var tracer = telemetry.getTracer(SCOPE, Version.JAVA_VEADK_VERSION);
+            if (tracer.isEnabled()) {
+                Span child =
+                        tracer.spanBuilder(client ? CLIENT : "retrieval")
+                                .setSpanKind(client ? SpanKind.CLIENT : SpanKind.INTERNAL)
+                                .setParent(parent)
+                                .setAllAttributes(initial)
+                                .startSpan();
+                // A no-op tracer may return the parent. Never change or end the caller's span.
+                if (child.getSpanContext().isValid()
+                        && !child.getSpanContext()
+                                .equals(Span.fromContext(parent).getSpanContext())) {
+                    span = child;
+                    context = parent.with(span);
+                }
+            }
         } catch (RuntimeException ignored) {
-            if (probe != null) histogram = null;
+            // A trace failure leaves independent duration recording available.
         }
+        attempt(() -> scope = context.makeCurrent());
         if (owner != null && !owner.start(this)) cancel();
     }
 

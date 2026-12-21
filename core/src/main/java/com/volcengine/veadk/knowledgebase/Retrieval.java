@@ -19,37 +19,57 @@ final class Retrieval {
     private record Failure(String error, boolean initiallyEmpty) {}
 
     private final IdentityHashMap<List<?>, Failure> failures = new IdentityHashMap<>();
-    private boolean closed;
+
+    private enum State {
+        ACTIVE,
+        CANCELLED,
+        FINISHED
+    }
+
+    private State state = State.ACTIVE;
+
+    static List<KnowledgebaseEntry> sync(BaseKnowledgebaseBackend backend, String query, int topK)
+            throws IOException {
+        return new Retrieval().search(backend, query, topK, Context.current(), false);
+    }
 
     static Single<List<KnowledgebaseEntry>> async(
             BaseKnowledgebaseBackend backend, String query, int topK) {
-        Context caller = Context.current();
+        Span caller = Span.current();
+        Retrieval enclosing = Context.current().get(KEY);
         return Single.defer(
                 () -> {
-                    // Prefer the subscribing span. A subscribeOn worker may have no context of its
-                    // own.
-                    Context subscriber = Context.current();
-                    Context base =
-                            Span.fromContext(subscriber).getSpanContext().isValid()
-                                            || caller == Context.root()
-                                    ? subscriber
-                                    : caller;
-                    var probe = subscriber.get(VikingKnowledgeProbe.KEY);
-                    Context parent =
-                            probe == null ? base : base.with(VikingKnowledgeProbe.KEY, probe);
+                    Context parent = subscriptionParent(caller, enclosing);
                     Retrieval retrieval = new Retrieval();
-                    return Single.fromCallable(() -> retrieval.search(backend, query, topK, parent))
+                    return Single.fromCallable(
+                                    () -> retrieval.search(backend, query, topK, parent, true))
                             .doOnDispose(retrieval::cancel);
                 });
     }
 
-    List<KnowledgebaseEntry> search(
-            BaseKnowledgebaseBackend backend, String query, int topK, Context parent)
+    private static Context subscriptionParent(Span caller, Retrieval enclosing) {
+        // A subscribeOn worker may lack a parent. Never replace subscriber baggage or other keys.
+        Context subscriber = Context.current();
+        if (Span.fromContext(subscriber).getSpanContext().isValid()) return subscriber;
+        if (caller.getSpanContext().isValid()) subscriber = subscriber.with(caller);
+        if (enclosing != null && subscriber.get(KEY) == null)
+            subscriber = subscriber.with(KEY, enclosing);
+        return subscriber;
+    }
+
+    private List<KnowledgebaseEntry> search(
+            BaseKnowledgebaseBackend backend, String query, int topK, Context parent, boolean async)
             throws IOException {
         try (var observation =
                 KnowledgeTelemetry.retrieval(parent.with(KEY, this), backend, query, topK)) {
             try {
                 var entries = backend.search(query, topK);
+                if (async && entries == null) {
+                    // Single.fromCallable rejects null after the callable returns. Let RxJava
+                    // create the original exception, without changing synchronous behavior.
+                    observation.failed("NullPointerException");
+                    return null;
+                }
                 String error = failure(entries);
                 if (error != null) {
                     observation.failed(error);
@@ -65,7 +85,7 @@ final class Retrieval {
             }
         } finally {
             synchronized (this) {
-                closed = true;
+                state = State.FINISHED;
                 failures.clear();
                 active.clear();
             }
@@ -73,9 +93,9 @@ final class Retrieval {
     }
 
     synchronized boolean start(KnowledgeTelemetry observation) {
-        if (closed) return false;
-        active.push(observation);
-        return true;
+        // A captured context can outlive search(). Later requests finish independently.
+        if (state == State.ACTIVE) active.push(observation);
+        return state != State.CANCELLED;
     }
 
     synchronized void end(KnowledgeTelemetry observation) {
@@ -83,7 +103,7 @@ final class Retrieval {
     }
 
     synchronized void mark(List<?> result, String error) {
-        if (!closed) failures.put(result, new Failure(error, result.isEmpty()));
+        if (state == State.ACTIVE) failures.put(result, new Failure(error, result.isEmpty()));
     }
 
     synchronized String failure(List<?> result) {
@@ -97,7 +117,8 @@ final class Retrieval {
     private void cancel() {
         List<KnowledgeTelemetry> pending;
         synchronized (this) {
-            closed = true;
+            if (state != State.ACTIVE) return;
+            state = State.CANCELLED;
             failures.clear();
             pending = List.copyOf(active);
             active.clear();

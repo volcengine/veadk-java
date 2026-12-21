@@ -18,10 +18,9 @@ final class KnowledgePreview {
     private KnowledgePreview() {}
 
     static boolean enabled() {
-        return Boolean.parseBoolean(System.getenv("OBSERVABILITY_OPENTELEMETRY_TRACE_CONTENT"))
-                && Boolean.parseBoolean(
-                        System.getenv()
-                                .getOrDefault("ADK_CAPTURE_MESSAGE_CONTENT_IN_SPANS", "true"));
+        // Match the Google ADK tool and model span content setting.
+        return Boolean.parseBoolean(
+                System.getenv().getOrDefault("ADK_CAPTURE_MESSAGE_CONTENT_IN_SPANS", "true"));
     }
 
     static void retrieval(Span span, String query, List<KnowledgebaseEntry> entries) {
