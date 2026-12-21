@@ -80,7 +80,8 @@ public class AttributeRewritingSpanExporter implements SpanExporter {
                     (key, value) -> {
                         String newKeyName = key.getKey();
 
-                        if ("gen_ai.system".equals(newKeyName)) {
+                        if ("gen_ai.system".equals(newKeyName)
+                                && !"viking_knowledge".equals(value)) {
                             builder.put(AttributeKey.stringKey(newKeyName), "ark");
                             return;
                         }

@@ -1,0 +1,820 @@
+/** Copyright (c) 2026 Beijing Volcano Engine Technology Co., Ltd. */
+package com.volcengine.veadk.knowledgebase.backends.viking;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+import com.volcengine.model.response.RawResponse;
+import com.volcengine.veadk.integration.vikingknowledgebase.VikingKnowledgebaseWrapper;
+import com.volcengine.veadk.knowledgebase.KnowledgeBase;
+import com.volcengine.veadk.knowledgebase.KnowledgeTelemetry;
+import com.volcengine.veadk.knowledgebase.KnowledgebaseEntry;
+import com.volcengine.veadk.knowledgebase.VikingKnowledgeProbe;
+import com.volcengine.veadk.knowledgebase.backends.BaseKnowledgebaseBackend;
+import com.volcengine.veadk.trace.OpenTelemetry;
+import com.volcengine.veadk.trace.exporter.AttributeRewritingSpanExporter;
+import com.volcengine.veadk.trace.exporter.ExporterFactory;
+import com.volcengine.veadk.utils.JSONUtil;
+import io.opentelemetry.api.GlobalOpenTelemetry;
+import io.opentelemetry.api.common.AttributeKey;
+import io.opentelemetry.api.trace.Span;
+import io.opentelemetry.api.trace.SpanContext;
+import io.opentelemetry.api.trace.SpanKind;
+import io.opentelemetry.api.trace.StatusCode;
+import io.opentelemetry.api.trace.TraceFlags;
+import io.opentelemetry.api.trace.TraceState;
+import io.opentelemetry.context.Context;
+import io.opentelemetry.sdk.OpenTelemetrySdk;
+import io.opentelemetry.sdk.common.CompletableResultCode;
+import io.opentelemetry.sdk.metrics.InstrumentType;
+import io.opentelemetry.sdk.metrics.SdkMeterProvider;
+import io.opentelemetry.sdk.metrics.data.AggregationTemporality;
+import io.opentelemetry.sdk.metrics.data.MetricData;
+import io.opentelemetry.sdk.metrics.export.CollectionRegistration;
+import io.opentelemetry.sdk.metrics.export.MetricReader;
+import io.opentelemetry.sdk.trace.SdkTracerProvider;
+import io.opentelemetry.sdk.trace.data.SpanData;
+import io.opentelemetry.sdk.trace.export.SimpleSpanProcessor;
+import io.opentelemetry.sdk.trace.export.SpanExporter;
+import io.opentelemetry.sdk.trace.samplers.Sampler;
+import io.reactivex.rxjava3.schedulers.Schedulers;
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.util.Collection;
+import java.util.Collections;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Supplier;
+import org.apache.http.NameValuePair;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.junitpioneer.jupiter.ClearEnvironmentVariable;
+import org.junitpioneer.jupiter.SetEnvironmentVariable;
+import org.junitpioneer.jupiter.SetSystemProperty;
+
+@ClearEnvironmentVariable(key = "ADK_CAPTURE_MESSAGE_CONTENT_IN_SPANS")
+@ClearEnvironmentVariable(key = "OBSERVABILITY_OPENTELEMETRY_TRACE_CONTENT")
+class KnowledgeTelemetryTest {
+    private static final String CLIENT = "knowledge_search_knowledge";
+    private static final String RETRIEVAL_DURATION = "gen_ai.retrieval.duration";
+    private static final String CLIENT_DURATION = "knowledge.client.operation.duration";
+    private static final String HIT =
+            """
+            {"code":0,"data":{"result_list":[{
+            "content":"found","point_id":"match","chunk_id":3,"score":0,"rerank_score":0.9,
+            "doc_info":{"doc_id":"doc","doc_meta":"[{\\"field_name\\":\\"user\\",\\"field_value\\":\\"private\\"}]"}}]}}
+            """;
+    private final List<SpanData> spans = new CopyOnWriteArrayList<>();
+    private final Reader reader = new Reader();
+    private OpenTelemetrySdk sdk;
+    private CountDownLatch exported = new CountDownLatch(0);
+    private io.opentelemetry.api.trace.Tracer previousTracer;
+
+    @BeforeEach
+    void setup() {
+        install(Sampler.alwaysOn(), true);
+    }
+
+    private void install(Sampler sampler, boolean metrics) {
+        cleanup();
+        var exporter = exporter();
+        var traces =
+                SdkTracerProvider.builder()
+                        .setSampler(sampler)
+                        .addSpanProcessor(
+                                SimpleSpanProcessor.create(
+                                        new AttributeRewritingSpanExporter(exporter)))
+                        .build();
+        var meters = SdkMeterProvider.builder();
+        if (metrics) meters.registerMetricReader(reader);
+        sdk =
+                OpenTelemetrySdk.builder()
+                        .setTracerProvider(traces)
+                        .setMeterProvider(meters.build())
+                        .buildAndRegisterGlobal();
+    }
+
+    private SpanExporter exporter() {
+        return new SpanExporter() {
+            public CompletableResultCode export(Collection<SpanData> data) {
+                spans.addAll(data);
+                data.forEach(span -> exported.countDown());
+                return CompletableResultCode.ofSuccess();
+            }
+
+            public CompletableResultCode flush() {
+                return CompletableResultCode.ofSuccess();
+            }
+
+            public CompletableResultCode shutdown() {
+                return CompletableResultCode.ofSuccess();
+            }
+        };
+    }
+
+    private void installVeAdk() {
+        cleanup();
+        previousTracer = com.google.adk.telemetry.Tracing.getTracer();
+        GlobalOpenTelemetry.resetForTest();
+        OpenTelemetry.initOpenTelemetry(
+                List.of(
+                        new ExporterFactory() {
+                            public SpanExporter create() {
+                                return exporter();
+                            }
+
+                            public Optional<MetricReader> metricReader() {
+                                return Optional.of(reader);
+                            }
+                        }));
+    }
+
+    @AfterEach
+    void cleanup() {
+        if (previousTracer != null) {
+            com.google.adk.telemetry.Tracing.setTracerForTesting(previousTracer);
+            previousTracer = null;
+        }
+        if (sdk != null) {
+            sdk.close();
+            sdk = null;
+        }
+        GlobalOpenTelemetry.resetForTest();
+    }
+
+    private VikingKnowledgebaseWrapper wrapper(Supplier<RawResponse> send) {
+        return new VikingKnowledgebaseWrapper("sample", "sample") {
+            @Override
+            public RawResponse json(String action, List<NameValuePair> params, String body) {
+                assertThat(action).isEqualTo("SearchKnowledge");
+                return send.get();
+            }
+        };
+    }
+
+    private KnowledgeBase viking(Supplier<RawResponse> send) {
+        return KnowledgeBase.builder()
+                .backendInstance(
+                        new VikingKnowledgebaseBackend("fixture", wrapper(send), true, 3, false))
+                .topK(4)
+                .build();
+    }
+
+    private static RawResponse ok(String body) {
+        return new RawResponse(body.getBytes(StandardCharsets.UTF_8), 0, null);
+    }
+
+    private MetricData metric(String name) {
+        return reader.registration.collectAllMetrics().stream()
+                .filter(m -> m.getName().equals(name))
+                .findFirst()
+                .orElseThrow();
+    }
+
+    private void duration(String name, long count, String error) {
+        MetricData metric = metric(name);
+        assertThat(metric.getUnit()).isEqualTo("s");
+        var points = metric.getHistogramData().getPoints();
+        assertThat(points).hasSize(1);
+        var point = points.iterator().next();
+        assertThat(point.getCount()).isEqualTo(count);
+        assertThat(point.getAttributes().get(AttributeKey.stringKey("error.type")))
+                .isEqualTo(error);
+        assertThat(point.getAttributes().toString())
+                .doesNotContain("question", "found", "match", "private");
+    }
+
+    @Test
+    @SetEnvironmentVariable(key = "OBSERVABILITY_OPENTELEMETRY_TRACE_CONTENT", value = "true")
+    void twoLayersHaveDifferentContentAndDimensions() throws Exception {
+        var parent = sdk.getTracer("test").spanBuilder("tool").startSpan();
+        try (var ignored = parent.makeCurrent()) {
+            var hit = viking(() -> ok(HIT)).search("question").get(0);
+            assertThat(hit.getMetadata())
+                    .containsEntry("id", "match")
+                    .containsEntry("score", "0")
+                    .containsEntry("user", "private");
+            assertThat(Span.current()).isSameAs(parent);
+        } finally {
+            parent.end();
+        }
+        assertThat(spans)
+                .extracting(SpanData::getName)
+                .containsExactly(CLIENT, "retrieval", "tool");
+        var client = spans.get(0);
+        var retrieval = spans.get(1);
+        assertThat(client.getParentSpanId()).isEqualTo(retrieval.getSpanId());
+        assertThat(retrieval.getParentSpanId()).isEqualTo(parent.getSpanContext().getSpanId());
+        assertThat(retrieval.getKind()).isEqualTo(SpanKind.INTERNAL);
+        assertThat(client.getKind()).isEqualTo(SpanKind.CLIENT);
+        assertThat(retrieval.getAttributes().get(AttributeKey.stringKey("gen_ai.provider.name")))
+                .isEqualTo("volcengine");
+        assertThat(retrieval.getAttributes().get(AttributeKey.longKey("gen_ai.retrieval.top_k")))
+                .isEqualTo(4L);
+        assertThat(
+                        retrieval
+                                .getAttributes()
+                                .get(AttributeKey.longKey("veadk.retrieval.result_count")))
+                .isEqualTo(1L);
+        assertThat(
+                        retrieval
+                                .getAttributes()
+                                .get(AttributeKey.stringKey("gen_ai.retrieval.query.text")))
+                .isEqualTo("question");
+        var documents =
+                JSONUtil.parseJson(
+                        retrieval
+                                .getAttributes()
+                                .get(AttributeKey.stringKey("gen_ai.retrieval.documents")));
+        assertThat(documents.get(0).get("score").isNumber()).isTrue();
+        assertThat(documents.get(0).get("content").asText()).isEqualTo("found");
+        assertThat(documents.get(0).get("id").asText()).isEqualTo("match");
+        assertThat(client.getAttributes().get(AttributeKey.stringKey("gen_ai.system")))
+                .isEqualTo("viking_knowledge");
+        assertThat(
+                        client.getAttributes()
+                                .get(AttributeKey.stringKey("veadk.knowledge.viking.response")))
+                .contains("point_id", "doc_id", "chunk_id", "score", "rerank_score")
+                .doesNotContain("private", "found");
+        assertThat(
+                        client.getAttributes()
+                                .get(AttributeKey.stringKey("veadk.knowledge.viking.request")))
+                .contains("question", "limit");
+        duration(CLIENT_DURATION, 1, null);
+        duration(RETRIEVAL_DURATION, 1, null);
+        assertThat(
+                        metric(CLIENT_DURATION)
+                                .getHistogramData()
+                                .getPoints()
+                                .iterator()
+                                .next()
+                                .getAttributes()
+                                .size())
+                .isEqualTo(5);
+        assertThat(
+                        metric(RETRIEVAL_DURATION)
+                                .getHistogramData()
+                                .getPoints()
+                                .iterator()
+                                .next()
+                                .getAttributes()
+                                .size())
+                .isEqualTo(2);
+    }
+
+    @Test
+    void coldSubscriptionsRestoreParentAndCountEachExecution() {
+        var calls = new AtomicInteger();
+        var knowledge =
+                viking(
+                        () -> {
+                            calls.incrementAndGet();
+                            return ok(HIT);
+                        });
+        var parent = sdk.getTracer("test").spanBuilder("tool").startSpan();
+        io.reactivex.rxjava3.core.Single<List<KnowledgebaseEntry>> single;
+        try (var ignored = parent.makeCurrent()) {
+            single = knowledge.searchAsync("question").subscribeOn(Schedulers.io());
+        }
+        assertThat(calls).hasValue(0);
+        assertThat(spans).isEmpty();
+        single.blockingGet();
+        single.blockingGet();
+        assertThat(calls).hasValue(2);
+        assertThat(spans)
+                .extracting(SpanData::getName)
+                .containsExactly(CLIENT, "retrieval", CLIENT, "retrieval");
+        for (int i = 0; i < 4; i += 2) {
+            assertThat(spans.get(i).getParentSpanId()).isEqualTo(spans.get(i + 1).getSpanId());
+            assertThat(spans.get(i + 1).getParentSpanId())
+                    .isEqualTo(parent.getSpanContext().getSpanId());
+        }
+        assertThat(spans)
+                .allSatisfy(
+                        span ->
+                                assertThat(span.getAttributes().toString())
+                                        .doesNotContain("question", "found", "match", "private"));
+        duration(CLIENT_DURATION, 2, null);
+        duration(RETRIEVAL_DURATION, 2, null);
+        parent.end();
+    }
+
+    @Test
+    void distinguishesFailedSdkStatusFromZeroResults() throws Exception {
+        var failed =
+                viking(() -> new RawResponse(null, 10005, new IOException("private"), null, 503));
+        assertThat(failed.search("question")).isEmpty();
+        assertThat(spans)
+                .hasSize(2)
+                .allSatisfy(
+                        s -> {
+                            assertThat(s.getStatus().getStatusCode()).isEqualTo(StatusCode.ERROR);
+                            assertThat(s.getAttributes().get(AttributeKey.stringKey("error.type")))
+                                    .isEqualTo("503");
+                            assertThat(
+                                            s.getAttributes()
+                                                    .get(
+                                                            AttributeKey.longKey(
+                                                                    "veadk.retrieval.result_count")))
+                                    .isNull();
+                        });
+        duration(RETRIEVAL_DURATION, 1, "503");
+        duration(CLIENT_DURATION, 1, "503");
+    }
+
+    @Test
+    void unsampledZeroHitsStillRecordDurations() throws Exception {
+        install(Sampler.alwaysOff(), true);
+        assertThat(viking(() -> ok("{}")).search("question")).isEmpty();
+        assertThat(spans).isEmpty();
+        duration(CLIENT_DURATION, 1, null);
+        duration(RETRIEVAL_DURATION, 1, null);
+    }
+
+    @Test
+    @SetEnvironmentVariable(key = "OBSERVABILITY_OPENTELEMETRY_TRACE_CONTENT", value = "true")
+    @SetEnvironmentVariable(key = "ADK_CAPTURE_MESSAGE_CONTENT_IN_SPANS", value = "false")
+    void adkCanDisableBothPreviewsWithoutChangingResults() throws Exception {
+        assertThat(viking(() -> ok(HIT)).search("question").get(0).getMetadata())
+                .containsEntry("id", "match");
+        assertThat(spans)
+                .hasSize(2)
+                .allSatisfy(
+                        s ->
+                                assertThat(s.getAttributes().toString())
+                                        .doesNotContain(
+                                                "question",
+                                                "match",
+                                                "found",
+                                                "private",
+                                                "gen_ai.retrieval.documents",
+                                                "veadk.knowledge.viking.request"));
+    }
+
+    @Test
+    @SetEnvironmentVariable(key = "OBSERVABILITY_OPENTELEMETRY_TRACE_CONTENT", value = "true")
+    void boundedPreviewsAndUserMetadataAreIndependent() throws Exception {
+        String text = "😀".repeat(1025);
+        String metadata =
+                JSONUtil.toJson(
+                        List.of(
+                                Map.of("field_name", "id", "field_value", "custom"),
+                                Map.of("field_name", "score", "field_value", "invalid")));
+        var hit =
+                Map.of(
+                        "point_id",
+                        "point",
+                        "score",
+                        0.5,
+                        "doc_info",
+                        Map.of("doc_meta", metadata, "doc_id", "x".repeat(257)),
+                        "content",
+                        text);
+        String body =
+                JSONUtil.toJson(
+                        Map.of("data", Map.of("result_list", Collections.nCopies(21, hit))));
+        var results = viking(() -> ok(body)).search(text);
+        assertThat(results).hasSize(21);
+        assertThat(results.get(0).getContent()).isEqualTo(text);
+        assertThat(results.get(0).getMetadata())
+                .containsEntry("id", "custom")
+                .containsEntry("score", "invalid");
+        var retrieval = spans.get(1).getAttributes();
+        assertThat(retrieval.get(AttributeKey.longKey("veadk.retrieval.result_count")))
+                .isEqualTo(21L);
+        assertThat(retrieval.get(AttributeKey.stringKey("gen_ai.retrieval.query.text")))
+                .isEqualTo("😀".repeat(1024));
+        var docs =
+                JSONUtil.parseJson(
+                        retrieval.get(AttributeKey.stringKey("gen_ai.retrieval.documents")));
+        assertThat(docs.size()).isEqualTo(20);
+        assertThat(docs.get(0).path("content").asText()).isEqualTo("😀".repeat(1024));
+        assertThat(docs.get(1).has("content")).isFalse();
+        assertThat(docs.get(0).path("id").asText()).isEqualTo("custom");
+        assertThat(docs.get(0).has("score")).isFalse();
+        var summaries =
+                JSONUtil.parseJson(
+                                spans.get(0)
+                                        .getAttributes()
+                                        .get(
+                                                AttributeKey.stringKey(
+                                                        "veadk.knowledge.viking.response")))
+                        .path("result_list");
+        assertThat(summaries.size()).isEqualTo(20);
+        assertThat(summaries.get(0).has("doc_id")).isFalse();
+        assertThat(summaries.get(0).path("score").asDouble()).isEqualTo(0.5);
+    }
+
+    @Test
+    @SetEnvironmentVariable(key = "OBSERVABILITY_OPENTELEMETRY_TRACE_CONTENT", value = "true")
+    void invalidSupplementaryFieldsDoNotCorruptHits() throws Exception {
+        var results =
+                viking(
+                                () ->
+                                        ok(
+                                                "{\"data\":{\"result_list\":[{\"content\":\"ok\",\"point_id\":\"bad\\ud800\",\"score\":1e999}]}}"))
+                        .search("question");
+        assertThat(results.get(0).getMetadata()).isEmpty();
+        assertThat(JSONUtil.toJson(results)).contains("ok").doesNotContain("bad");
+        assertThat(
+                        spans.get(0)
+                                .getAttributes()
+                                .get(AttributeKey.stringKey("veadk.knowledge.viking.response")))
+                .doesNotContain("point_id", "bad");
+    }
+
+    @Test
+    @SetEnvironmentVariable(key = "OBSERVABILITY_OPENTELEMETRY_TRACE_CONTENT", value = "true")
+    void businessRejectionAndInvalidJsonRetainLegacyReturnBehavior() throws Exception {
+        var rejected = viking(() -> ok("{\"code\":42,\"data\":{}}"));
+        assertThat(rejected.search("question")).isEmpty();
+        assertThat(viking(() -> ok("{")).search("question")).isEmpty();
+        assertThat(spans)
+                .hasSize(4)
+                .allSatisfy(
+                        s -> {
+                            assertThat(s.getStatus().getStatusCode()).isEqualTo(StatusCode.ERROR);
+                            assertThat(s.getAttributes().toString())
+                                    .doesNotContain("question", "veadk.retrieval.result_count");
+                        });
+        assertThat(spans)
+                .extracting(s -> s.getAttributes().get(AttributeKey.stringKey("error.type")))
+                .containsExactly(
+                        "VikingBusinessError",
+                        "VikingBusinessError",
+                        "JsonEOFException",
+                        "JsonEOFException");
+        for (var name : List.of(CLIENT_DURATION, RETRIEVAL_DURATION)) {
+            assertThat(metric(name).getHistogramData().getPoints())
+                    .hasSize(2)
+                    .allSatisfy(point -> assertThat(point.getCount()).isEqualTo(1));
+        }
+    }
+
+    @Test
+    @SetEnvironmentVariable(key = "OBSERVABILITY_OPENTELEMETRY_TRACE_CONTENT", value = "true")
+    void rejectedHitsStayAvailableToCallerButAreNotExported() throws Exception {
+        var kb = viking(() -> ok(HIT.replace("\"code\":0", "\"code\":42")));
+        assertThat(kb.search("question").get(0).getContent()).isEqualTo("found");
+        assertThat(spans)
+                .hasSize(2)
+                .allSatisfy(
+                        span -> {
+                            assertThat(span.getStatus().getStatusCode())
+                                    .isEqualTo(StatusCode.ERROR);
+                            assertThat(span.getAttributes().toString())
+                                    .doesNotContain(
+                                            "question",
+                                            "found",
+                                            "match",
+                                            "veadk.retrieval.result_count");
+                        });
+        duration(CLIENT_DURATION, 1, "VikingBusinessError");
+        duration(RETRIEVAL_DURATION, 1, "VikingBusinessError");
+    }
+
+    @Test
+    void mutableEmptyFailureCanBeFilledByFallback() throws Exception {
+        var failed = wrapper(() -> ok("{\"code\":42,\"data\":{}}"));
+        var kb =
+                KnowledgeBase.builder()
+                        .backendInstance(
+                                new BaseKnowledgebaseBackend() {
+                                    public void precheckIndexNaming() {}
+
+                                    public List<KnowledgebaseEntry> search(String query, int topK) {
+                                        var source =
+                                                failed.searchKnowledge(
+                                                        "fixture", query, topK, null, false, 0);
+                                        List<KnowledgebaseEntry> entries =
+                                                KnowledgeTelemetry.forward(
+                                                        source, new java.util.ArrayList<>());
+                                        entries.add(new KnowledgebaseEntry("cached", Map.of()));
+                                        return entries;
+                                    }
+                                })
+                        .build();
+        assertThat(kb.search("question").get(0).getContent()).isEqualTo("cached");
+        duration(CLIENT_DURATION, 1, "VikingBusinessError");
+        duration(RETRIEVAL_DURATION, 1, null);
+    }
+
+    @Test
+    void retriesUseIndependentObservationsAndPreserveExceptionIdentity() {
+        var timeout = new IllegalStateException("private");
+        var attempt = new AtomicInteger();
+        var single =
+                viking(
+                                () -> {
+                                    if (attempt.incrementAndGet() < 3) throw timeout;
+                                    return ok("{}");
+                                })
+                        .searchKnowledgebase("question");
+        single.test().assertError(e -> e == timeout);
+        assertThat(single.retry(1).blockingGet().getKnowledgebaseEntries()).isEmpty();
+        assertThat(attempt).hasValue(3);
+        assertThat(spans).hasSize(6);
+        assertThat(
+                        spans.get(5)
+                                .getAttributes()
+                                .get(AttributeKey.longKey("veadk.retrieval.result_count")))
+                .isEqualTo(0L);
+        assertThat(spans.get(5).getStatus().getStatusCode()).isEqualTo(StatusCode.UNSET);
+        for (var name : List.of(CLIENT_DURATION, RETRIEVAL_DURATION)) {
+            assertThat(metric(name).getHistogramData().getPoints())
+                    .extracting(p -> p.getCount())
+                    .containsExactlyInAnyOrder(1L, 2L);
+        }
+    }
+
+    @Test
+    void forwardingFailedEntriesPreservesStatusWhileFallbackRemainsSuccess() throws Exception {
+        var failed = viking(() -> new RawResponse(null, 10005, null, null, 503));
+        var wrapper =
+                KnowledgeBase.builder()
+                        .backendInstance(
+                                new BaseKnowledgebaseBackend() {
+                                    public void precheckIndexNaming() {}
+
+                                    public List<KnowledgebaseEntry> search(String query, int topK)
+                                            throws IOException {
+                                        var entries = failed.search(query);
+                                        return query.equals("forward") ? entries : List.of();
+                                    }
+                                })
+                        .build();
+        assertThat(wrapper.search("forward")).isEmpty();
+        assertThat(spans.get(2).getAttributes().get(AttributeKey.stringKey("error.type")))
+                .isEqualTo("503");
+        assertThat(wrapper.search("fallback")).isEmpty();
+        assertThat(
+                        spans.get(5)
+                                .getAttributes()
+                                .get(AttributeKey.longKey("veadk.retrieval.result_count")))
+                .isEqualTo(0L);
+        assertThat(
+                        spans.get(5)
+                                .getAttributes()
+                                .get(AttributeKey.stringKey("veadk.knowledge.backend")))
+                .isEqualTo("custom");
+    }
+
+    @Test
+    void concurrentSubscriptionsAreIsolated() {
+        var request = viking(() -> ok(HIT)).searchAsync("question");
+        io.reactivex.rxjava3.core.Flowable.range(1, 10)
+                .flatMapSingle(i -> request.subscribeOn(Schedulers.io()))
+                .blockingLast();
+        assertThat(spans).hasSize(20);
+        assertThat(spans.stream().map(SpanData::getTraceId).distinct().count()).isEqualTo(10);
+        duration(CLIENT_DURATION, 10, null);
+        duration(RETRIEVAL_DURATION, 10, null);
+    }
+
+    @Test
+    void cancellationClosesBothLayersBeforeALateResponse() throws Exception {
+        var entered = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var executor = Executors.newSingleThreadExecutor();
+        try {
+            var pending =
+                    viking(
+                                    () -> {
+                                        entered.countDown();
+                                        com.google.common.util.concurrent.Uninterruptibles
+                                                .awaitUninterruptibly(release);
+                                        return ok(HIT);
+                                    })
+                            .searchAsync("question")
+                            .subscribeOn(Schedulers.from(executor))
+                            .test();
+            assertThat(entered.await(5, TimeUnit.SECONDS)).isTrue();
+            pending.dispose();
+            assertThat(spans).hasSize(2);
+            duration(CLIENT_DURATION, 1, "CancellationException");
+            duration(RETRIEVAL_DURATION, 1, "CancellationException");
+            release.countDown();
+            assertThat(
+                            executor.submit(() -> Span.current().getSpanContext().isValid())
+                                    .get(5, TimeUnit.SECONDS))
+                    .isFalse();
+            assertThat(spans).hasSize(2);
+            pending.assertNoValues();
+        } finally {
+            release.countDown();
+            executor.shutdownNow();
+        }
+    }
+
+    @Test
+    void legacyProbeKeepsClientOwnershipAndLogicalStatus() throws Exception {
+        try (var ignored =
+                Context.current()
+                        .with(VikingKnowledgeProbe.KEY, VikingKnowledgeProbe.ACTIVE)
+                        .makeCurrent()) {
+            var kb =
+                    viking(
+                            () -> {
+                                assertThat(VikingKnowledgeProbe.isSuppressed()).isFalse();
+                                return new RawResponse(null, 10005, null, null, 503);
+                            });
+            assertThat(kb.search("question")).isEmpty();
+        }
+        assertThat(spans).extracting(SpanData::getName).containsExactly("retrieval");
+        assertThat(reader.registration.collectAllMetrics())
+                .extracting(MetricData::getName)
+                .containsExactly(RETRIEVAL_DURATION);
+        duration(RETRIEVAL_DURATION, 1, "503");
+    }
+
+    @Test
+    void suppressionIsScopedAndReevaluatedOnNestedRequests() throws Exception {
+        installVeAdk();
+        exported = new CountDownLatch(3);
+        var nested =
+                viking(
+                        () -> {
+                            assertThat(VikingKnowledgeProbe.isSuppressed()).isFalse();
+                            return ok("{}");
+                        });
+        try (var ignored =
+                Context.current()
+                        .with(
+                                VikingKnowledgeProbe.KEY,
+                                VikingKnowledgeProbe.SUPPORTS_LOCAL_SUPPRESSION)
+                        .makeCurrent()) {
+            var outer =
+                    viking(
+                            () -> {
+                                assertThat(VikingKnowledgeProbe.isSuppressed()).isTrue();
+                                try (var legacy =
+                                        Context.current()
+                                                .with(
+                                                        VikingKnowledgeProbe.KEY,
+                                                        VikingKnowledgeProbe.ACTIVE)
+                                                .makeCurrent()) {
+                                    nested.searchAsync("nested").blockingGet();
+                                }
+                                assertThat(VikingKnowledgeProbe.isSuppressed()).isTrue();
+                                return ok(HIT);
+                            });
+            outer.search("question");
+            assertThat(VikingKnowledgeProbe.isSuppressed()).isFalse();
+        }
+        assertThat(exported.await(5, TimeUnit.SECONDS)).isTrue();
+        assertThat(spans)
+                .extracting(SpanData::getName)
+                .containsExactly("retrieval", CLIENT, "retrieval");
+        duration(CLIENT_DURATION, 1, null);
+        duration(RETRIEVAL_DURATION, 2, null);
+    }
+
+    @Test
+    @SetSystemProperty(key = "veadk.viking.knowledge.probe", value = "SUPPORTS_LOCAL_SUPPRESSION")
+    void noReaderRetainsProbeButAnUnsampledTraceStillOwnsMetrics() throws Exception {
+        install(Sampler.alwaysOn(), false);
+        viking(
+                        () -> {
+                            assertThat(VikingKnowledgeProbe.isSuppressed()).isFalse();
+                            return ok(HIT);
+                        })
+                .search("question");
+        assertThat(spans).extracting(SpanData::getName).containsExactly("retrieval");
+        installVeAdk();
+        var parent =
+                Span.wrap(
+                        SpanContext.create(
+                                "0123456789abcdef0123456789abcdef",
+                                "abcdef0123456789",
+                                TraceFlags.getDefault(),
+                                TraceState.getDefault()));
+        try (var ignored = parent.makeCurrent()) {
+            viking(
+                            () -> {
+                                assertThat(VikingKnowledgeProbe.isSuppressed()).isTrue();
+                                return ok(HIT);
+                            })
+                    .search("question");
+        }
+        assertThat(spans).hasSize(1);
+        duration(CLIENT_DURATION, 1, null);
+        duration(RETRIEVAL_DURATION, 1, null);
+    }
+
+    @Test
+    @SetSystemProperty(key = "veadk.viking.knowledge.probe", value = "SUPPORTS_LOCAL_SUPPRESSION")
+    void externalMeterWithoutSpanProcessorCannotTakeOverAnActiveProbe() throws Exception {
+        cleanup();
+        sdk =
+                OpenTelemetrySdk.builder()
+                        .setMeterProvider(
+                                SdkMeterProvider.builder().registerMetricReader(reader).build())
+                        .buildAndRegisterGlobal();
+        viking(
+                        () -> {
+                            assertThat(VikingKnowledgeProbe.isSuppressed()).isFalse();
+                            return ok("{}");
+                        })
+                .search("question");
+        assertThat(reader.registration.collectAllMetrics())
+                .extracting(MetricData::getName)
+                .containsExactly(RETRIEVAL_DURATION);
+    }
+
+    @Test
+    @SetEnvironmentVariable(key = "OBSERVABILITY_OPENTELEMETRY_TRACE_CONTENT", value = "true")
+    void invalidUserTextCannotCorruptTheSerializedPreview() throws Exception {
+        String invalid = "bad" + (char) 0xd800;
+        var kb =
+                KnowledgeBase.builder()
+                        .backendInstance(
+                                new BaseKnowledgebaseBackend() {
+                                    public void precheckIndexNaming() {}
+
+                                    public List<KnowledgebaseEntry> search(String query, int topK) {
+                                        return List.of(
+                                                new KnowledgebaseEntry(
+                                                        invalid, Map.of("id", invalid)));
+                                    }
+                                })
+                        .build();
+        var result = kb.search(invalid);
+        assertThat(result.get(0).getMetadata()).containsEntry("id", invalid);
+        var attrs = spans.get(0).getAttributes();
+        var docs = attrs.get(AttributeKey.stringKey("gen_ai.retrieval.documents"));
+        assertThat(JSONUtil.parseJson(docs).get(0).has("id")).isFalse();
+        assertThat(StandardCharsets.UTF_8.newEncoder().canEncode(docs)).isTrue();
+        assertThat(
+                        StandardCharsets.UTF_8
+                                .newEncoder()
+                                .canEncode(
+                                        attrs.get(
+                                                AttributeKey.stringKey(
+                                                        "gen_ai.retrieval.query.text"))))
+                .isTrue();
+    }
+
+    @Test
+    void subscriptionProbeDeclarationOverridesAssemblyContext() {
+        var parent = sdk.getTracer("test").spanBuilder("assembly").startSpan();
+        io.reactivex.rxjava3.core.Single<List<KnowledgebaseEntry>> single;
+        try (var ignored = parent.makeCurrent()) {
+            single = viking(() -> ok(HIT)).searchAsync("question");
+        }
+        try (var active =
+                Context.root()
+                        .with(VikingKnowledgeProbe.KEY, VikingKnowledgeProbe.ACTIVE)
+                        .makeCurrent()) {
+            single.blockingGet();
+        }
+        parent.end();
+        assertThat(spans).extracting(SpanData::getName).containsExactly("retrieval", "assembly");
+        assertThat(spans.get(0).getParentSpanId()).isEqualTo(parent.getSpanContext().getSpanId());
+    }
+
+    @Test
+    void recordingFailuresDoNotAffectSearchOrSubsequentInitialization() throws Exception {
+        GlobalOpenTelemetry.resetForTest();
+        var kb = viking(() -> ok(HIT));
+        assertThat(kb.search("question")).hasSize(1);
+        var broken = org.mockito.Mockito.mock(io.opentelemetry.api.OpenTelemetry.class);
+        org.mockito.Mockito.when(broken.getTracerProvider())
+                .thenThrow(new IllegalStateException("tracing"));
+        org.mockito.Mockito.when(broken.getMeterProvider())
+                .thenThrow(new IllegalStateException("metrics"));
+        GlobalOpenTelemetry.set(broken);
+        assertThat(kb.search("question")).hasSize(1);
+        assertThat(spans).isEmpty();
+        GlobalOpenTelemetry.resetForTest();
+        GlobalOpenTelemetry.set(sdk);
+        assertThat(kb.search("question")).hasSize(1);
+        duration(CLIENT_DURATION, 1, null);
+        duration(RETRIEVAL_DURATION, 1, null);
+    }
+
+    private static final class Reader implements MetricReader {
+        CollectionRegistration registration;
+
+        public void register(CollectionRegistration registration) {
+            this.registration = registration;
+        }
+
+        public AggregationTemporality getAggregationTemporality(InstrumentType type) {
+            return AggregationTemporality.CUMULATIVE;
+        }
+
+        public CompletableResultCode forceFlush() {
+            return CompletableResultCode.ofSuccess();
+        }
+
+        public CompletableResultCode shutdown() {
+            return CompletableResultCode.ofSuccess();
+        }
+    }
+}

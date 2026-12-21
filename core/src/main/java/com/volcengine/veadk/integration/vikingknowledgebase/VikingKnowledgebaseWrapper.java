@@ -23,6 +23,7 @@ import com.volcengine.model.Credentials;
 import com.volcengine.model.ServiceInfo;
 import com.volcengine.model.response.RawResponse;
 import com.volcengine.service.BaseServiceImpl;
+import com.volcengine.veadk.knowledgebase.KnowledgeTelemetry;
 import com.volcengine.veadk.utils.EnvUtil;
 import com.volcengine.veadk.utils.JSONUtil;
 import java.io.IOException;
@@ -30,6 +31,7 @@ import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse.BodyHandlers;
+import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -265,6 +267,7 @@ public class VikingKnowledgebaseWrapper extends BaseServiceImpl {
             Map<String, String> metadata,
             boolean rerank,
             int chunkDiffusionCount) {
+        var observation = KnowledgeTelemetry.viking(collectionName, query, topK);
         try {
             Map<String, Object> body = new HashMap<>();
             body.put("name", collectionName);
@@ -302,15 +305,21 @@ public class VikingKnowledgebaseWrapper extends BaseServiceImpl {
                         "SearchKnowledge failed, path:{}, status:{}",
                         SEARCH_KNOWLEDGE_PATH,
                         response.statusCode());
-                return Collections.emptyList();
+                int status = response.statusCode();
+                observation.failed(
+                        status >= 400 && status < 600
+                                ? Integer.toString(status)
+                                : "VikingSdkError");
+                return observation.outcome(Collections.unmodifiableList(new ArrayList<>()));
             }
 
-            log.debug(
-                    "SearchKnowledge request:{}, raw response:{}",
-                    bodyStr,
-                    JSONUtil.parseJson(response.body()));
-
             JsonNode rootNode = JSONUtil.parseJson(response.body());
+            JsonNode code = rootNode.path("code");
+            if ((code.isNumber() && code.doubleValue() != 0)
+                    || (code.isTextual() && !"0".equals(code.textValue()))) {
+                // Preserve the SDK's result while attributing a rejected business request.
+                observation.failed("VikingBusinessError");
+            }
             JsonNode resultList = rootNode.path("data").path("result_list");
 
             List<KnowledgebaseEntry> entries = new ArrayList<>();
@@ -331,20 +340,40 @@ public class VikingKnowledgebaseWrapper extends BaseServiceImpl {
                             }
                         }
                     }
+                    String pointId = result.path("point_id").textValue();
+                    if (pointId != null
+                            && !pointId.isBlank()
+                            && StandardCharsets.UTF_8.newEncoder().canEncode(pointId)) {
+                        entryMetadata.putIfAbsent("id", pointId);
+                    }
+                    JsonNode score = result.path("score");
+                    if (score.isNumber() && Double.isFinite(score.doubleValue())) {
+                        entryMetadata.putIfAbsent("score", score.asText());
+                    }
                     entries.add(new KnowledgebaseEntry(content, entryMetadata));
                 }
             }
-            return entries;
+            observation.response(resultList);
+            return observation.outcome(entries);
         } catch (IOException e) {
             log.error("searchKnowledge failed", e);
-            return Collections.emptyList();
+            observation.failed(e.getClass().getSimpleName());
+            return observation.outcome(Collections.unmodifiableList(new ArrayList<>()));
+        } catch (RuntimeException | Error e) {
+            observation.failed(e.getClass().getSimpleName());
+            throw e;
+        } finally {
+            observation.close();
         }
     }
 
     private VikingHttpResponse postWithAkSk(String action, String bodyStr) throws IOException {
         RawResponse response = json(action, null, bodyStr);
         String body = response.getData() == null ? "" : new String(response.getData());
-        return new VikingHttpResponse(response.getCode(), body);
+        int status = response.getCode();
+        if (status != SdkError.SUCCESS.getNumber() && response.getHttpCode() >= 400)
+            status = response.getHttpCode();
+        return new VikingHttpResponse(status, body);
     }
 
     private VikingHttpResponse postWithApiKey(String path, String bodyStr) throws IOException {

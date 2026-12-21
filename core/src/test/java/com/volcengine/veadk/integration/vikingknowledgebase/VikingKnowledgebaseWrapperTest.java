@@ -10,9 +10,15 @@ import static org.mockito.Mockito.when;
 import com.volcengine.error.SdkError;
 import com.volcengine.model.response.RawResponse;
 import com.volcengine.veadk.utils.JSONUtil;
+import io.opentelemetry.api.GlobalOpenTelemetry;
+import io.opentelemetry.api.common.AttributeKey;
+import io.opentelemetry.api.trace.Span;
+import io.opentelemetry.sdk.OpenTelemetrySdk;
+import io.opentelemetry.sdk.trace.ReadableSpan;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.net.http.HttpRequest;
+import java.net.http.HttpTimeoutException;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.Collections;
@@ -22,6 +28,7 @@ import java.util.Optional;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Flow;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.Mockito;
@@ -186,6 +193,31 @@ class VikingKnowledgebaseWrapperTest {
                 wrapper.searchKnowledge("test_collection", "query", 2, null, true, 3);
 
         assertTrue(result.isEmpty());
+    }
+
+    @Test
+    void searchKnowledge_timeoutKeepsEmptyResultAndReportsClientError() {
+        GlobalOpenTelemetry.resetForTest();
+        try (var sdk = OpenTelemetrySdk.builder().buildAndRegisterGlobal()) {
+            var client = new AtomicReference<Span>();
+            var wrapper =
+                    new VikingKnowledgebaseWrapper(
+                            null,
+                            null,
+                            "api-key",
+                            request -> {
+                                client.set(Span.current());
+                                throw new HttpTimeoutException("timed out");
+                            });
+            assertTrue(wrapper.searchKnowledge("fixture", "question", 2, null, true, 3).isEmpty());
+            var span = ((ReadableSpan) client.get()).toSpanData();
+            assertTrue(span.hasEnded());
+            assertEquals(
+                    "HttpTimeoutException",
+                    span.getAttributes().get(AttributeKey.stringKey("error.type")));
+        } finally {
+            GlobalOpenTelemetry.resetForTest();
+        }
     }
 
     @Test

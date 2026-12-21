@@ -35,6 +35,15 @@ import java.util.List;
 import java.util.concurrent.TimeUnit;
 
 public class OpenTelemetry {
+    private static volatile io.opentelemetry.api.OpenTelemetry withBothExporters;
+
+    /**
+     * An externally registered SDK can have an enabled tracer but no span processor.
+     * Only claim probe ownership for the exact registration whose exporters we know.
+     */
+    public static boolean hasTraceAndMetricExporters(io.opentelemetry.api.OpenTelemetry telemetry) {
+        return telemetry != null && telemetry == withBothExporters;
+    }
 
     public static void initOpenTelemetry(List<ExporterFactory> exporterFactories) {
 
@@ -95,6 +104,7 @@ public class OpenTelemetry {
         }
 
         sdkBuilder.buildAndRegisterGlobal();
+        withBothExporters = meterProvider == null ? null : GlobalOpenTelemetry.getOrNoop();
 
         Tracing.setTracerForTesting(GlobalOpenTelemetry.getTracer("veadk"));
 

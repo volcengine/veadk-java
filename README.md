@@ -361,6 +361,54 @@ Example setup (macOS / Linux):
 export MODEL_AGENT_API_KEY="<your-ark-api-key>"
 ```
 
+## Knowledge base retrieval
+
+| What is measured | Span | Duration histogram (seconds) |
+| --- | --- | --- |
+| One logical search, including any client time | `retrieval` (INTERNAL) | `gen_ai.retrieval.duration` |
+| One Viking search request | `knowledge_search_knowledge` (CLIENT) | `knowledge.client.operation.duration` |
+
+Use `KnowledgeBase.search`, `searchAsync` or `searchKnowledgebase` for the outer
+span. Creating a `Single` performs no search. Each subscription, including a
+retry, measures its own execution. A scheduler worker without a current span
+can inherit the caller's span captured when the search was assembled.
+Disposal ends the observation even if a blocking request finishes later.
+
+Success records `veadk.retrieval.result_count`, including zero. Failures record
+`error.type` and omit the count and previews. This includes known Viking errors
+for which the existing API returns an empty list. Viking keeps metadata as
+`Map<String, String>` and fills missing `id` and `score` from `point_id` and
+the original score, including zero. Existing metadata wins. A valid numeric
+score is represented as a number in the document preview.
+
+### Content and privacy
+
+Previews are off by default. Set `OBSERVABILITY_OPENTELEMETRY_TRACE_CONTENT=true`
+to enable them for both layers. Set `ADK_CAPTURE_MESSAGE_CONTENT_IN_SPANS=false`
+to disable both previews and ADK message capture. Turning off only VeADK
+previews still allows existing ADK tool and model spans to contain queries
+or results.
+
+`gen_ai.retrieval.query.text` contains up to 1,024 characters.
+`gen_ai.retrieval.documents` is a JSON string with up to 20 hits sharing
+1,024 characters of text. IDs longer than 256 characters are omitted.
+`veadk.knowledge.viking.request` and `veadk.knowledge.viking.response` contain
+bounded JSON summaries. The client histogram includes the collection name
+(`gen_ai.knowledge.collection`) even with previews off. Avoid sensitive
+collection names or filter this dimension in a metric view before export.
+
+### Dedicated Viking instrumentation
+
+VeADK records client telemetry by default. If a dedicated probe already
+records Viking searches, set `-Dveadk.viking.knowledge.probe=ACTIVE` or put
+`VikingKnowledgeProbe.ACTIVE` under `VikingKnowledgeProbe.KEY` in the current
+OpenTelemetry context. Use `SUPPORTS_LOCAL_SUPPRESSION` only if the probe skips
+both signals when `VikingKnowledgeProbe.isSuppressed()` returns true. VeADK
+takes over only when the current SDK has both a span exporter and a metric
+reader registered via `OpenTelemetry.initOpenTelemetry`. For externally
+configured providers the probe keeps both signals. An unsampled trace can
+still record duration. Generic HTTP instrumentation needs no special handling.
+
 ## Run the Project Examples
 
 ### Build the Project

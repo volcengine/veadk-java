@@ -19,6 +19,7 @@ import com.volcengine.veadk.knowledgebase.backends.BaseKnowledgebaseBackend;
 import com.volcengine.veadk.knowledgebase.backends.opensearch.OpensearchKnowledgebaseBackend;
 import com.volcengine.veadk.knowledgebase.backends.viking.VikingKnowledgebaseBackend;
 import com.volcengine.veadk.knowledgebase.backends.viking.VikingKnowledgebaseConfig;
+import io.opentelemetry.context.Context;
 import io.reactivex.rxjava3.core.Completable;
 import io.reactivex.rxjava3.core.Single;
 import java.io.IOException;
@@ -69,7 +70,7 @@ public class KnowledgeBase implements BaseKnowledgebaseService, AutoCloseable {
     }
 
     public List<KnowledgebaseEntry> search(String query) throws IOException {
-        return backend.search(query, topK);
+        return new Retrieval().search(backend, query, topK, Context.current());
     }
 
     public Completable addFromDirectoryAsync(String directory) {
@@ -93,7 +94,7 @@ public class KnowledgeBase implements BaseKnowledgebaseService, AutoCloseable {
     }
 
     public Single<List<KnowledgebaseEntry>> searchAsync(String query) {
-        return Single.fromCallable(() -> backend.search(query, topK));
+        return Retrieval.async(backend, query, topK);
     }
 
     @Override

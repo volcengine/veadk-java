@@ -16,6 +16,7 @@
 package com.volcengine.veadk.knowledgebase.backends.viking;
 
 import com.volcengine.veadk.integration.vikingknowledgebase.VikingKnowledgebaseWrapper;
+import com.volcengine.veadk.knowledgebase.KnowledgeTelemetry;
 import com.volcengine.veadk.knowledgebase.KnowledgebaseEntry;
 import com.volcengine.veadk.knowledgebase.backends.BaseKnowledgebaseBackend;
 import java.io.IOException;
@@ -83,11 +84,18 @@ public class VikingKnowledgebaseBackend implements BaseKnowledgebaseBackend {
         if (StringUtils.isBlank(query)) {
             return List.of();
         }
-        return wrapper
-                .searchKnowledge(collectionName, query, topK, null, rerank, chunkDiffusionCount)
-                .stream()
-                .map(VikingKnowledgebaseBackend::toKnowledgebaseEntry)
-                .toList();
+        var hits =
+                wrapper.searchKnowledge(
+                        collectionName, query, topK, null, rerank, chunkDiffusionCount);
+        // Stream.toList() can share an empty singleton across independent requests. Give each
+        // result its own identity to distinguish a failed request from a successful empty fallback.
+        List<KnowledgebaseEntry> entries =
+                hits.isEmpty()
+                        ? java.util.Collections.unmodifiableList(new java.util.ArrayList<>())
+                        : hits.stream()
+                                .map(VikingKnowledgebaseBackend::toKnowledgebaseEntry)
+                                .toList();
+        return KnowledgeTelemetry.forward(hits, entries);
     }
 
     private void ensureCollection() {
