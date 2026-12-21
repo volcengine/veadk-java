@@ -14,6 +14,7 @@ import io.opentelemetry.api.trace.SpanKind;
 import io.opentelemetry.api.trace.StatusCode;
 import io.opentelemetry.context.Context;
 import io.opentelemetry.context.Scope;
+import java.time.Instant;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicBoolean;
 
@@ -125,7 +126,7 @@ public final class KnowledgeTelemetry implements AutoCloseable {
             // A trace failure leaves independent duration recording available.
         }
         attempt(() -> scope = context.makeCurrent());
-        if (owner != null && !owner.start(this)) cancel();
+        if (owner != null && !owner.start(this)) cancel(System.nanoTime(), Instant.now());
     }
 
     void results(List<KnowledgebaseEntry> entries) {
@@ -157,23 +158,22 @@ public final class KnowledgeTelemetry implements AutoCloseable {
         return converted;
     }
 
-    void cancel() {
-        finish("CancellationException");
+    void cancel(long endNanos, Instant endTime) {
+        finish("CancellationException", endNanos, endTime);
     }
 
     @Override
     public void close() {
         try {
-            finish(error);
+            if (owner == null || owner.end(this)) finish(error, System.nanoTime(), null);
         } finally {
-            if (owner != null) owner.end(this);
             attempt(scope::close);
         }
     }
 
-    private void finish(String failure) {
+    private void finish(String failure, long endNanos, Instant endTime) {
         if (!ended.compareAndSet(false, true)) return;
-        double seconds = (System.nanoTime() - started) / 1_000_000_000.0;
+        double seconds = (endNanos - started) / 1_000_000_000.0;
         try {
             if (failure != null) {
                 attempt(() -> span.setAttribute("error.type", failure));
@@ -203,7 +203,8 @@ public final class KnowledgeTelemetry implements AutoCloseable {
                                         context));
             }
         } finally {
-            attempt(span::end);
+            if (endTime == null) attempt(span::end);
+            else attempt(() -> span.end(endTime));
         }
     }
 

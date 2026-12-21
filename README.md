@@ -370,16 +370,26 @@ export MODEL_AGENT_API_KEY="<your-ark-api-key>"
 
 Use `KnowledgeBase.search`, `searchAsync` or `searchKnowledgebase` for the outer
 span. Creating a `Single` performs no search. Each subscription, including a
-retry, measures its own execution. A scheduler worker without a current span
-can inherit the span captured when the search was assembled. The subscriber
-keeps its own baggage. Disposal ends the observation even if a blocking
-request finishes later.
+retry, measures its own execution. The current context at execution supplies
+the parent span and baggage. Reusing a cold `Single` does not reuse its
+creator's trace. Plain `subscribeOn` does not propagate the subscribing
+thread's context. For an existing executor, use
+`Schedulers.from(Context.taskWrapping(executor))` to propagate it.
+
+Disposing a subscription cancels active observations, including nested
+searches. Export runs asynchronously with the cancellation timestamp.
+A blocking backend that ignores interruption may still finish later.
 
 Success records `veadk.retrieval.result_count`, including zero. Failures record
 `error.type` and omit the count and previews. This includes known Viking errors
 for which the existing API returns an empty list. An empty response body,
-a non-object root or a non-null `result_list` of the wrong type records
-`VikingInvalidResponse` without changing the returned list. Viking keeps metadata as
+a non-object root, a non-object `data` or hit, or a non-null `result_list`
+of the wrong type records `VikingInvalidResponse` without changing the
+returned list. When a wrapper forwards rejected hits, copying the list does
+not turn the retrieval into a success. Replacing all hits with new cache
+entries can produce a successful retrieval.
+
+Viking keeps metadata as
 `Map<String, String>` and fills missing `id` and `score` from `point_id` and
 the original score, including zero. Existing metadata wins. A valid numeric
 score is represented as a number in the document preview.
@@ -390,7 +400,9 @@ Both layers follow ADK's message capture setting. With tracing enabled,
 successful searches include query and result previews by default. Set
 `ADK_CAPTURE_MESSAGE_CONTENT_IN_SPANS=false` before starting the JVM to
 disable previews and ADK tool and model message capture. Duration metrics
-and successful result counts remain available.
+and successful result counts remain available. When capture is enabled,
+ADK may record returned documents in tool and model spans even when
+knowledge spans omit previews after a Viking error.
 
 `gen_ai.retrieval.query.text` contains up to 1,024 characters.
 `gen_ai.retrieval.documents` is a JSON string with up to 20 hits sharing

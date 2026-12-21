@@ -2,6 +2,8 @@ package com.volcengine.veadk.integration.vikingknowledgebase;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.isNull;
@@ -150,6 +152,35 @@ class VikingKnowledgebaseWrapperTest {
     }
 
     @Test
+    void failedSearchReturnsIndependentEmptyResultsWithLegacyNoOpOperations() {
+        var failed = new CapturingTransport(503, "");
+        var wrapper = new VikingKnowledgebaseWrapper(null, null, "api-key", failed);
+        var first = wrapper.searchKnowledge("fixture", "one", 2, null, true, 3);
+        var second = wrapper.searchKnowledge("fixture", "two", 2, null, true, 3);
+
+        assertNotSame(first, second);
+        first.sort(null);
+        assertFalse(first.removeIf(entry -> true));
+        assertThrows(UnsupportedOperationException.class, () -> first.add(null));
+    }
+
+    @Test
+    void signedSearchDecodesPointIdsAsUtf8() {
+        String body =
+                """
+                {"data":{"result_list":[{"point_id":"文档一","content":"命中"}]}}
+                """;
+        var response = new RawResponse(body.getBytes(StandardCharsets.UTF_8), 0, null);
+        Mockito.doReturn(response)
+                .when(vikingKnowledgebaseWrapper)
+                .json(anyString(), isNull(), anyString());
+
+        var hits = vikingKnowledgebaseWrapper.searchKnowledge("fixture", "q", 2, null, true, 3);
+        assertEquals("文档一", hits.get(0).getMetadata().get("id"));
+        assertEquals("命中", hits.get(0).getContent());
+    }
+
+    @Test
     void searchKnowledge_withApiKey_postsBearerRequest() throws Exception {
         CapturingTransport transport =
                 new CapturingTransport(
@@ -209,7 +240,10 @@ class VikingKnowledgebaseWrapperTest {
                                 client.set(Span.current());
                                 throw new HttpTimeoutException("timed out");
                             });
-            assertTrue(wrapper.searchKnowledge("fixture", "question", 2, null, true, 3).isEmpty());
+            var result = wrapper.searchKnowledge("fixture", "question", 2, null, true, 3);
+            assertTrue(result.isEmpty());
+            result.sort(null);
+            assertFalse(result.removeIf(entry -> true));
             var span = ((ReadableSpan) client.get()).toSpanData();
             assertTrue(span.hasEnded());
             assertEquals(

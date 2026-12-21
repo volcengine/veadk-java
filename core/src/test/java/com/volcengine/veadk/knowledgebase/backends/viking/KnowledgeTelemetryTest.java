@@ -3,6 +3,7 @@ package com.volcengine.veadk.knowledgebase.backends.viking;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import com.google.common.util.concurrent.Uninterruptibles;
 import com.volcengine.model.response.RawResponse;
 import com.volcengine.veadk.integration.vikingknowledgebase.VikingKnowledgebaseWrapper;
 import com.volcengine.veadk.knowledgebase.KnowledgeBase;
@@ -40,11 +41,13 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.Callable;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
 import org.apache.http.NameValuePair;
 import org.junit.jupiter.api.AfterEach;
@@ -67,6 +70,7 @@ class KnowledgeTelemetryTest {
     private final List<SpanData> spans = new CopyOnWriteArrayList<>();
     private final Reader reader = new Reader();
     private OpenTelemetrySdk sdk;
+    private Runnable onExport = () -> {};
 
     @BeforeEach
     void setup() {
@@ -96,6 +100,7 @@ class KnowledgeTelemetryTest {
         return new SpanExporter() {
             public CompletableResultCode export(Collection<SpanData> data) {
                 spans.addAll(data);
+                onExport.run();
                 return CompletableResultCode.ofSuccess();
             }
 
@@ -239,23 +244,34 @@ class KnowledgeTelemetryTest {
 
     @Test
     @SetEnvironmentVariable(key = "ADK_CAPTURE_MESSAGE_CONTENT_IN_SPANS", value = "false")
-    void coldSubscriptionsRestoreParentAndCountEachExecution() {
+    void coldSubscriptionsUsePropagatedParentAndCountEachExecution() {
         var calls = new AtomicInteger();
         var knowledge =
                 viking(
                         () -> {
                             calls.incrementAndGet();
+                            assertThat(Baggage.current().getEntryValue("tenant"))
+                                    .isEqualTo("subscriber");
                             return ok(HIT);
                         });
         var parent = sdk.getTracer("test").spanBuilder("tool").startSpan();
-        io.reactivex.rxjava3.core.Single<List<KnowledgebaseEntry>> single;
-        try (var ignored = parent.makeCurrent()) {
-            single = knowledge.searchAsync("question").subscribeOn(Schedulers.io());
+        var executor = Executors.newSingleThreadExecutor();
+        var single =
+                knowledge
+                        .searchAsync("question")
+                        .subscribeOn(Schedulers.from(Context.taskWrapping(executor)));
+        var subscriber =
+                Context.root()
+                        .with(parent)
+                        .with(Baggage.builder().put("tenant", "subscriber").build());
+        try (var ignored = subscriber.makeCurrent()) {
+            assertThat(calls).hasValue(0);
+            assertThat(spans).isEmpty();
+            single.blockingGet();
+            single.blockingGet();
+        } finally {
+            executor.shutdownNow();
         }
-        assertThat(calls).hasValue(0);
-        assertThat(spans).isEmpty();
-        single.blockingGet();
-        single.blockingGet();
         assertThat(calls).hasValue(2);
         assertThat(spans)
                 .extracting(SpanData::getName)
@@ -427,13 +443,17 @@ class KnowledgeTelemetryTest {
     }
 
     @Test
-    void invalidResponseShapesRetainEmptyResultsButOmitBothPreviews() throws Exception {
-        var bodies = List.of("", "null", "[]", "{\"data\":{\"result_list\":{}}}");
+    void invalidResponseShapesPreserveResultsButOmitBothPreviews() throws Exception {
+        var bodies =
+                List.of("", "null", "[]", "{\"data\":\"bad\"}", "{\"data\":{\"result_list\":{}}}");
         for (String body : bodies) {
             assertThat(viking(() -> ok(body)).search("question")).isEmpty();
         }
+        assertThat(viking(() -> ok("{\"data\":{\"result_list\":[null]}}")).search("question"))
+                .hasSize(1);
+        int cases = bodies.size() + 1;
         assertThat(spans)
-                .hasSize(2 * bodies.size())
+                .hasSize(2 * cases)
                 .allSatisfy(
                         span -> {
                             assertThat(span.getStatus().getStatusCode())
@@ -449,8 +469,8 @@ class KnowledgeTelemetryTest {
                                             "gen_ai.retrieval.documents",
                                             "veadk.knowledge.viking.response");
                         });
-        duration(CLIENT_DURATION, bodies.size(), "VikingInvalidResponse");
-        duration(RETRIEVAL_DURATION, bodies.size(), "VikingInvalidResponse");
+        duration(CLIENT_DURATION, cases, "VikingInvalidResponse");
+        duration(RETRIEVAL_DURATION, cases, "VikingInvalidResponse");
     }
 
     @Test
@@ -683,6 +703,8 @@ class KnowledgeTelemetryTest {
         var release = new CountDownLatch(1);
         var executor = Executors.newSingleThreadExecutor();
         try {
+            var exported = new CountDownLatch(2);
+            onExport = exported::countDown;
             var pending =
                     viking(
                                     () -> {
@@ -696,6 +718,7 @@ class KnowledgeTelemetryTest {
                             .test();
             assertThat(entered.await(5, TimeUnit.SECONDS)).isTrue();
             pending.dispose();
+            assertThat(exported.await(5, TimeUnit.SECONDS)).isTrue();
             assertThat(spans).hasSize(2);
             duration(CLIENT_DURATION, 1, "CancellationException");
             duration(RETRIEVAL_DURATION, 1, "CancellationException");
@@ -709,6 +732,283 @@ class KnowledgeTelemetryTest {
         } finally {
             release.countDown();
             executor.shutdownNow();
+        }
+    }
+
+    @FunctionalInterface
+    private interface Delegate extends BaseKnowledgebaseBackend {
+        @Override
+        default void precheckIndexNaming() {}
+    }
+
+    private static KnowledgeBase custom(Delegate delegate) {
+        return KnowledgeBase.builder().backendInstance(delegate).build();
+    }
+
+    @Test
+    void rejectedToolEntriesRemainRejectedUnlessReplaced() throws Exception {
+        var inner = viking(() -> ok(HIT.replace("\"code\":0", "\"code\":42")));
+        var outer =
+                custom(
+                        (query, topK) -> {
+                            var hits =
+                                    inner.searchKnowledgebase(query)
+                                            .blockingGet()
+                                            .getKnowledgebaseEntries();
+                            return query.equals("forward")
+                                    ? hits
+                                    : List.of(new KnowledgebaseEntry("cached", Map.of()));
+                        });
+
+        assertThat(outer.search("forward").get(0).getContent()).isEqualTo("found");
+        assertThat(spans)
+                .hasSize(3)
+                .allSatisfy(
+                        span -> {
+                            assertThat(
+                                            span.getAttributes()
+                                                    .get(AttributeKey.stringKey("error.type")))
+                                    .isEqualTo("VikingBusinessError");
+                            assertThat(span.getAttributes().toString())
+                                    .doesNotContain(
+                                            "found",
+                                            "forward",
+                                            "gen_ai.retrieval.documents",
+                                            "veadk.retrieval.result_count");
+                        });
+        assertThat(outer.search("cache").get(0).getContent()).isEqualTo("cached");
+        var fallback = spans.get(5);
+        assertThat(fallback.getStatus().getStatusCode()).isEqualTo(StatusCode.UNSET);
+        assertThat(
+                        fallback.getAttributes()
+                                .get(AttributeKey.stringKey("gen_ai.retrieval.documents")))
+                .contains("cached")
+                .doesNotContain("found");
+    }
+
+    @Test
+    void filteringRejectedEntriesOutOfMixedResultsRestoresSuccess() throws Exception {
+        var inner = viking(() -> ok(HIT.replace("\"code\":0", "\"code\":42")));
+        var mixed =
+                custom(
+                        (query, topK) -> {
+                            var hits = new java.util.ArrayList<>(inner.search(query));
+                            hits.add(new KnowledgebaseEntry("cached", Map.of()));
+                            return hits;
+                        });
+        var outer = custom((query, topK) -> mixed.search(query).subList(1, 2));
+        assertThat(outer.search("query").get(0).getContent()).isEqualTo("cached");
+        assertThat(spans).hasSize(4);
+        assertThat(spans.get(2).getStatus().getStatusCode()).isEqualTo(StatusCode.ERROR);
+        assertThat(spans.get(2).getAttributes().toString())
+                .doesNotContain("gen_ai.retrieval.documents");
+        assertThat(spans.get(3).getStatus().getStatusCode()).isEqualTo(StatusCode.UNSET);
+        assertThat(
+                        spans.get(3)
+                                .getAttributes()
+                                .get(AttributeKey.stringKey("gen_ai.retrieval.documents")))
+                .contains("cached")
+                .doesNotContain("found");
+    }
+
+    @Test
+    void lazyFallbackFailureDuringObservationDoesNotBreakTheCaller() throws Exception {
+        var inner = viking(() -> ok(HIT.replace("\"code\":0", "\"code\":42")));
+        var lazy =
+                new java.util.AbstractList<KnowledgebaseEntry>() {
+                    public KnowledgebaseEntry get(int index) {
+                        if (index == 30) throw new IllegalStateException("not loaded");
+                        return new KnowledgebaseEntry("cached", Map.of());
+                    }
+
+                    public int size() {
+                        return 50;
+                    }
+                };
+        var outer =
+                custom(
+                        (query, topK) -> {
+                            inner.search(query);
+                            return lazy;
+                        });
+        var hits = outer.search("query");
+        assertThat(hits).isSameAs(lazy);
+        assertThat(hits.get(0).getContent()).isEqualTo("cached");
+        assertThat(spans.get(2).getAttributes().toString())
+                .doesNotContain("gen_ai.retrieval.documents");
+    }
+
+    @Test
+    void workerSpanDoesNotHideEnclosingFailure() throws Exception {
+        var inner = viking(() -> new RawResponse(null, 10005, null, null, 503));
+        var outer =
+                custom(
+                        (query, topK) -> {
+                            var work = inner.searchAsync(query);
+                            return CompletableFuture.supplyAsync(
+                                            () -> {
+                                                var worker =
+                                                        sdk.getTracer("test")
+                                                                .spanBuilder("worker")
+                                                                .setNoParent()
+                                                                .startSpan();
+                                                try (var ignored = worker.makeCurrent()) {
+                                                    return work.blockingGet();
+                                                } finally {
+                                                    worker.end();
+                                                }
+                                            })
+                                    .join();
+                        });
+        assertThat(outer.search("forward")).isEmpty();
+        assertThat(spans)
+                .extracting(SpanData::getName)
+                .containsExactly(CLIENT, "retrieval", "worker", "retrieval");
+        assertThat(spans.get(1).getParentSpanId()).isEqualTo(spans.get(2).getSpanId());
+        assertThat(spans.get(3).getAttributes().get(AttributeKey.stringKey("error.type")))
+                .isEqualTo("503");
+    }
+
+    @Test
+    void toolConversionFailureDoesNotEmitSuccessfulRetrieval() {
+        custom((q, k) -> Collections.singletonList(null))
+                .searchKnowledgebase("question")
+                .test()
+                .assertError(NullPointerException.class);
+        assertThat(spans)
+                .singleElement()
+                .satisfies(
+                        span -> {
+                            assertThat(
+                                            span.getAttributes()
+                                                    .get(AttributeKey.stringKey("error.type")))
+                                    .isEqualTo("NullPointerException");
+                            assertThat(span.getAttributes().toString())
+                                    .doesNotContain(
+                                            "question",
+                                            "veadk.retrieval.result_count",
+                                            "gen_ai.retrieval.documents");
+                        });
+        duration(RETRIEVAL_DURATION, 1, "NullPointerException");
+    }
+
+    @Test
+    void slowCancellationExporterCannotDeliverLateSuccess() throws Exception {
+        var entered = new CountDownLatch(1);
+        var releaseBackend = new CountDownLatch(1);
+        var exporting = new CountDownLatch(1);
+        var releaseExport = new CountDownLatch(1);
+        var exported = new CountDownLatch(1);
+        var scheduler = Executors.newSingleThreadExecutor();
+        var disposer = Executors.newSingleThreadExecutor();
+        onExport =
+                () -> {
+                    exporting.countDown();
+                    Uninterruptibles.awaitUninterruptibly(releaseExport);
+                    exported.countDown();
+                };
+        try {
+            var pending =
+                    custom(
+                                    (q, k) -> {
+                                        entered.countDown();
+                                        Uninterruptibles.awaitUninterruptibly(releaseBackend);
+                                        return List.of();
+                                    })
+                            .searchAsync("question")
+                            .subscribeOn(Schedulers.from(scheduler))
+                            .test();
+            assertThat(entered.await(5, TimeUnit.SECONDS)).isTrue();
+            var disposed = disposer.submit(pending::dispose);
+            assertThat(exporting.await(5, TimeUnit.SECONDS)).isTrue();
+            assertThat(pending.isDisposed()).isTrue();
+            releaseBackend.countDown();
+            scheduler.submit(() -> {}).get(5, TimeUnit.SECONDS);
+            pending.assertNoValues().assertNoErrors();
+            disposed.get(5, TimeUnit.SECONDS);
+            duration(RETRIEVAL_DURATION, 1, "CancellationException");
+        } finally {
+            releaseBackend.countDown();
+            releaseExport.countDown();
+            scheduler.shutdownNow();
+            disposer.shutdownNow();
+        }
+        assertThat(exported.await(5, TimeUnit.SECONDS)).isTrue();
+    }
+
+    @Test
+    void nestedCancellationClaimsBothRetrievalsBeforeExportAndStaysCancelled() throws Exception {
+        var entered = new CountDownLatch(1);
+        var releaseBackend = new CountDownLatch(1);
+        var exporting = new CountDownLatch(1);
+        var releaseExport = new CountDownLatch(1);
+        var exported = new CountDownLatch(3);
+        var scheduler = Executors.newSingleThreadExecutor();
+        var disposer = Executors.newSingleThreadExecutor();
+        var later = new AtomicReference<Runnable>();
+        var wrapper = wrapper(() -> ok(HIT));
+        var inner =
+                viking(
+                        () -> {
+                            later.set(
+                                    Context.current()
+                                            .wrap(
+                                                    (Runnable)
+                                                            () ->
+                                                                    wrapper.searchKnowledge(
+                                                                            "fixture", "later", 1,
+                                                                            null, false, 0)));
+                            entered.countDown();
+                            Uninterruptibles.awaitUninterruptibly(releaseBackend);
+                            return ok(HIT);
+                        });
+        onExport =
+                () -> {
+                    exporting.countDown();
+                    Uninterruptibles.awaitUninterruptibly(releaseExport);
+                    exported.countDown();
+                };
+        try {
+            var pending =
+                    custom((q, k) -> inner.search(q))
+                            .searchAsync("question")
+                            .subscribeOn(Schedulers.from(scheduler))
+                            .test();
+            assertThat(entered.await(5, TimeUnit.SECONDS)).isTrue();
+            var disposed = disposer.submit(pending::dispose);
+            assertThat(exporting.await(5, TimeUnit.SECONDS)).isTrue();
+            releaseBackend.countDown();
+            scheduler.submit(() -> {}).get(5, TimeUnit.SECONDS);
+            pending.assertNoValues().assertNoErrors();
+            disposed.get(5, TimeUnit.SECONDS);
+            releaseExport.countDown();
+            assertThat(exported.await(5, TimeUnit.SECONDS)).isTrue();
+            // All active observations use the cancellation time, not the time the exporter resumes.
+            assertThat(spans)
+                    .extracting(SpanData::getEndEpochNanos)
+                    .containsOnly(spans.get(0).getEndEpochNanos());
+            later.get().run();
+            assertThat(spans)
+                    .hasSize(4)
+                    .allSatisfy(
+                            span -> {
+                                assertThat(
+                                                span.getAttributes()
+                                                        .get(AttributeKey.stringKey("error.type")))
+                                        .isEqualTo("CancellationException");
+                                assertThat(span.getAttributes().toString())
+                                        .doesNotContain(
+                                                "found",
+                                                "question",
+                                                "later",
+                                                "veadk.retrieval.result_count");
+                            });
+            duration(CLIENT_DURATION, 2, "CancellationException");
+        } finally {
+            releaseBackend.countDown();
+            releaseExport.countDown();
+            scheduler.shutdownNow();
+            disposer.shutdownNow();
         }
     }
 
@@ -795,7 +1095,7 @@ class KnowledgeTelemetryTest {
     }
 
     @Test
-    void subscriptionInheritsOnlyAssemblySpanWhenMissingAParent() {
+    void subscriptionWithoutSpanNeverJoinsAnotherRequestsAssemblyTrace() {
         var parent = sdk.getTracer("test").spanBuilder("assembly").startSpan();
         try {
             assertSubscriberContext(parent);
@@ -830,10 +1130,12 @@ class KnowledgeTelemetryTest {
         }
         try (var ignored = subscriber.makeCurrent()) {
             assertThat(single.blockingGet()).hasSize(1);
+            assertThat(single.blockingGet()).hasSize(1);
             assertThat(Context.current()).isSameAs(subscriber);
         }
         assertThat(spans.get(1).getParentSpanId())
-                .isEqualTo(assemblySpan.getSpanContext().getSpanId());
+                .isEqualTo(Span.getInvalid().getSpanContext().getSpanId());
+        assertThat(spans.get(1).getTraceId()).isNotEqualTo(spans.get(3).getTraceId());
     }
 
     @Test

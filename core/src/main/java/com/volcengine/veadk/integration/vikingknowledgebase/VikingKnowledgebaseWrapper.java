@@ -310,7 +310,9 @@ public class VikingKnowledgebaseWrapper extends BaseServiceImpl {
                         status >= 400 && status < 600
                                 ? Integer.toString(status)
                                 : "VikingSdkError");
-                return observation.outcome(Collections.unmodifiableList(new ArrayList<>()));
+                // A distinct empty array-backed list keeps sort and removeIf as no-ops while
+                // preserving each failed request's identity for the enclosing retrieval.
+                return observation.outcome(Arrays.asList());
             }
 
             JsonNode rootNode = JSONUtil.parseJson(response.body());
@@ -320,11 +322,13 @@ public class VikingKnowledgebaseWrapper extends BaseServiceImpl {
                 // Preserve the SDK's result while attributing a rejected business request.
                 observation.failed("VikingBusinessError");
             }
-            JsonNode resultList = rootNode.path("data").path("result_list");
+            JsonNode data = rootNode.path("data");
+            JsonNode resultList = data.path("result_list");
 
             // Jackson returns a missing node for an empty body. Preserve the empty list for
             // callers, but do not report malformed responses as successful zero-hit searches.
             if (!rootNode.isObject()
+                    || (!data.isMissingNode() && !data.isObject())
                     || (!resultList.isMissingNode()
                             && !resultList.isNull()
                             && !resultList.isArray())) {
@@ -333,6 +337,7 @@ public class VikingKnowledgebaseWrapper extends BaseServiceImpl {
             List<KnowledgebaseEntry> entries = new ArrayList<>();
             if (resultList.isArray()) {
                 for (JsonNode result : resultList) {
+                    if (!result.isObject()) observation.failed("VikingInvalidResponse");
                     String content = result.path("content").asText("");
                     JsonNode docMetaRawStr = result.path("doc_info").path("doc_meta");
                     Map<String, String> entryMetadata = new HashMap<>();
@@ -366,7 +371,7 @@ public class VikingKnowledgebaseWrapper extends BaseServiceImpl {
         } catch (IOException e) {
             log.error("searchKnowledge failed", e);
             observation.failed(e.getClass().getSimpleName());
-            return observation.outcome(Collections.unmodifiableList(new ArrayList<>()));
+            return observation.outcome(Arrays.asList());
         } catch (RuntimeException | Error e) {
             observation.failed(e.getClass().getSimpleName());
             throw e;
@@ -377,7 +382,10 @@ public class VikingKnowledgebaseWrapper extends BaseServiceImpl {
 
     private VikingHttpResponse postWithAkSk(String action, String bodyStr) throws IOException {
         RawResponse response = json(action, null, bodyStr);
-        String body = response.getData() == null ? "" : new String(response.getData());
+        String body =
+                response.getData() == null
+                        ? ""
+                        : new String(response.getData(), StandardCharsets.UTF_8);
         int status = response.getCode();
         if (status != SdkError.SUCCESS.getNumber() && response.getHttpCode() >= 400)
             status = response.getHttpCode();

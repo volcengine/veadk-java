@@ -341,12 +341,19 @@ export MODEL_AGENT_API_KEY="<your-ark-api-key>"
 
 通过 `KnowledgeBase.search`、`searchAsync` 或 `searchKnowledgebase` 记录外层 Span。
 创建 `Single` 时不发起检索，每次订阅（包括重试）按实际执行单独计量。
-调度线程没有当前 Span 时，可继承组装检索时调用方的 Span。订阅方保留自己的 Baggage。
-取消订阅时结束观测，即使阻塞请求稍后才返回。
+父 Span 和 Baggage 取自执行时的上下文。复用冷 `Single` 时不会沿用创建它的线程当时的链路。
+普通 `subscribeOn` 不会自动传递订阅线程的上下文。已有线程池时，可使用
+`Schedulers.from(Context.taskWrapping(executor))` 显式传递。
+
+取消订阅会结束仍在进行的观测，包括嵌套检索。遥测按取消时刻异步导出。
+如果阻塞的后端忽略中断，请求仍可能在取消后返回。
 
 成功时记录 `veadk.retrieval.result_count`，包括零命中。失败时记录 `error.type`，省略命中数和预览。
-现有 API 返回空列表的已知 Viking 错误也按失败记录。响应体为空、根节点不是对象，或
-`result_list` 非空值（非 null）且不是数组时，记录 `VikingInvalidResponse`，返回的列表保持不变。
+现有 API 返回空列表的已知 Viking 错误也按失败记录。响应体为空，根节点、`data` 或命中项不是对象，
+或 `result_list` 既非 null 也非数组时，记录 `VikingInvalidResponse`，返回的列表保持不变。
+包装器只复制列表、仍返回被拒绝的命中对象时，外层检索仍按失败记录。
+如果所有命中都换成了新的缓存条目，外层检索可以记为成功。
+
 Viking 保持元数据的 `Map<String, String>` 类型，
 根据 `point_id` 和原始分数补入缺失的 `id` 和 `score`，包括零分。已有元数据优先。
 可解析为有效数字的分数在文档预览中以数值表示。
@@ -356,6 +363,8 @@ Viking 保持元数据的 `Map<String, String>` 类型，
 两层埋点沿用 ADK 的消息采集开关。启用追踪后，成功的检索默认包含查询和结果预览。
 在启动 JVM 前设置 `ADK_CAPTURE_MESSAGE_CONTENT_IN_SPANS=false`，可同时关闭检索预览
 和 ADK 工具及模型的消息正文采集。耗时指标和成功检索的命中数仍会保留。
+开启正文采集时，即使知识库 Span 在 Viking 报错后省略了预览，
+ADK 仍可能在工具和模型 Span 中记录返回给应用的文档。
 
 `gen_ai.retrieval.query.text` 最多保留 1,024 个字符。`gen_ai.retrieval.documents` 为 JSON 字符串，
 最多包含 20 条命中，正文合计最多 1,024 个字符。超过 256 个字符的标识符会被省略。
