@@ -408,6 +408,20 @@ null with `NullPointerException`. Making the tool's immutable copy preserves
 uncertainty, even for an empty result. If that copy encounters a rejected hit,
 the whole result fails without a second read.
 
+The tool's immutable list fixes membership and order. It shares the original
+`KnowledgebaseEntry` objects with the backend result. Later evidence about a
+shared hit leaves the saved batch record, finished spans and exported metrics
+unchanged. A **new retrieval** that returns the same list uses the saved batch
+record and the latest provenance of the hits it checks.
+
+For example, a tool call can succeed with one hit. If an adapter later uses
+`KnowledgeTelemetry.forward` to pass an opaque source to a full view of the
+original list, that hit becomes unknown unless it already has its own evidence.
+Reusing the tool copy then records the duration with
+`veadk.retrieval.outcome=unknown` and omits the query, documents and count.
+A confirmed rejection makes the new retrieval fail. A verified independent
+cache hit remains successful.
+
 Known Viking failures include requests that return an empty list. An empty
 response body, a non-object root, `data` or hit, or a non-null `result_list`
 of the wrong type records `VikingInvalidResponse` without changing the result.
@@ -465,7 +479,6 @@ user metadata and serialized entries. Use a fresh list for each composition.
   Nested full views use the same registration. Creating a full view or
   forwarding the same evidence to it leaves the edit history intact.
   Partial ranges keep their own evidence.
-  Later registrations leave completed spans and immutable tool copies unchanged.
   Inserting or removing members invalidates that evidence for the list and
   affected views. A filter that removes nothing leaves it intact.
   Replacements through the root or any overlapping view invalidate evidence

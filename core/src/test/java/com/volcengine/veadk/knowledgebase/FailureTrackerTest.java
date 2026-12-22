@@ -4,6 +4,7 @@ package com.volcengine.veadk.knowledgebase;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -224,6 +225,33 @@ class FailureTrackerTest {
         var raw = new Object();
         tracker.mark(raw, "VikingBusinessError");
         return tracker.convert(raw, new KnowledgebaseEntry("rejected", Map.of()));
+    }
+
+    @Test
+    void reusedToolCopyKeepsItsBatchRecordWhenHitEvidenceChanges()
+            throws ReflectiveOperationException {
+        var hit = new KnowledgebaseEntry("rejected", Map.of());
+        var root = new FailureTracker.MutableResults<KnowledgebaseEntry>();
+        root.add(hit);
+        var copy = tracker.toolCopy(root);
+        assertSame(hit, copy.get(0));
+        assertNull(hit.retrievalOrigin);
+
+        // inspect() combines the two kinds of evidence. Read the saved batch
+        // separately to check that classifying a later use never overwrites it.
+        var batchOrigin = FailureTracker.class.getDeclaredMethod("batchOrigin", List.class);
+        batchOrigin.setAccessible(true);
+        var original = batchOrigin.invoke(tracker, copy);
+        assertEquals(FailureTracker.Outcome.success(1), original);
+
+        tracker.forward(Collections.unmodifiableList(List.of(hit)), root.subList(0, 1));
+        assertEquals(FailureTracker.Outcome.UNKNOWN, hit.retrievalOrigin);
+        assertEquals(FailureTracker.Outcome.UNKNOWN, tracker.inspect(copy, null));
+        assertSame(original, batchOrigin.invoke(tracker, copy));
+
+        tracker.convert(rejectedEntry(), hit);
+        assertEquals("VikingBusinessError", tracker.failure(copy));
+        assertSame(original, batchOrigin.invoke(tracker, copy));
     }
 
     @Test

@@ -3,6 +3,7 @@ package com.volcengine.veadk.knowledgebase.backends.viking;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.Assertions.assertAll;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import com.google.common.util.concurrent.Uninterruptibles;
 import com.volcengine.model.response.RawResponse;
@@ -2880,6 +2881,146 @@ class KnowledgeTelemetryTest {
         assertKnown(spans.get(2), 0);
         assertRejected(spans.get(3), "503");
         assertCustomDurations(0, 1, 4, "503");
+    }
+
+    private enum HitEvidence {
+        UNCHANGED,
+        UNKNOWN,
+        REJECTED,
+        INDEPENDENT
+    }
+
+    @Test
+    void reusedToolCopyWithUnchangedHit() throws Exception {
+        checkReusedToolCopy(HitEvidence.UNCHANGED, true);
+    }
+
+    @Test
+    void reusedToolCopyWithLaterUnknownHit() throws Exception {
+        checkReusedToolCopy(HitEvidence.UNKNOWN, true);
+    }
+
+    @Test
+    void reusedToolCopyWithLaterRejection() throws Exception {
+        checkReusedToolCopy(HitEvidence.REJECTED, true);
+    }
+
+    @Test
+    void reusedToolCopyWithIndependentCacheHit() throws Exception {
+        checkReusedToolCopy(HitEvidence.INDEPENDENT, true);
+    }
+
+    @Test
+    @SetEnvironmentVariable(key = "ADK_CAPTURE_MESSAGE_CONTENT_IN_SPANS", value = "false")
+    void reusedToolCopyWithUnchangedHitWithoutCapture() throws Exception {
+        checkReusedToolCopy(HitEvidence.UNCHANGED, false);
+    }
+
+    @Test
+    @SetEnvironmentVariable(key = "ADK_CAPTURE_MESSAGE_CONTENT_IN_SPANS", value = "false")
+    void reusedToolCopyWithLaterUnknownHitWithoutCapture() throws Exception {
+        checkReusedToolCopy(HitEvidence.UNKNOWN, false);
+    }
+
+    @Test
+    @SetEnvironmentVariable(key = "ADK_CAPTURE_MESSAGE_CONTENT_IN_SPANS", value = "false")
+    void reusedToolCopyWithLaterRejectionWithoutCapture() throws Exception {
+        checkReusedToolCopy(HitEvidence.REJECTED, false);
+    }
+
+    @Test
+    @SetEnvironmentVariable(key = "ADK_CAPTURE_MESSAGE_CONTENT_IN_SPANS", value = "false")
+    void reusedToolCopyWithIndependentCacheHitWithoutCapture() throws Exception {
+        checkReusedToolCopy(HitEvidence.INDEPENDENT, false);
+    }
+
+    private void checkReusedToolCopy(HitEvidence evidence, boolean capture) throws Exception {
+        var metadata = Map.of("id", "match", "user", "untouched");
+        var hit = new KnowledgebaseEntry("found", metadata);
+        var root = KnowledgeTelemetry.<KnowledgebaseEntry>mutableResults();
+        root.add(hit);
+        var response = custom((q, k) -> root).searchKnowledgebase("original").blockingGet();
+        List<KnowledgebaseEntry> copy = response.getKnowledgebaseEntries();
+        assertThat(copy).isNotSameAs(root).containsExactly(hit);
+        assertThat(copy.get(0)).isSameAs(hit);
+        assertThrows(UnsupportedOperationException.class, copy::clear);
+        var serialized = JSONUtil.toJson(response);
+        assertThat(serialized).contains("found", "untouched");
+        assertThat(spans).hasSize(1);
+        var original = spans.get(0);
+        var attributes = original.getAttributes();
+        assertToolCopySuccess(original, "original", capture);
+        assertCustomDurations(0, 0, 1);
+        var sample = metric(RETRIEVAL_DURATION).getHistogramData().getPoints().iterator().next();
+        long elapsed = original.getEndEpochNanos() - original.getStartEpochNanos();
+        assertThat(Math.round(sample.getSum() * 1e9)).isEqualTo(elapsed);
+
+        var opaque = new OpaqueHits(hit);
+        if (evidence == HitEvidence.INDEPENDENT) KnowledgeTelemetry.independentHit(hit);
+        if (evidence != HitEvidence.UNCHANGED) {
+            var alias = root.subList(0, root.size());
+            assertThat(KnowledgeTelemetry.forward(opaque, alias)).isSameAs(alias);
+        }
+        if (evidence == HitEvidence.REJECTED) {
+            // The adapter can now link this exact DTO to a rejected Viking hit.
+            assertThat(KnowledgeTelemetry.forwardHit(rejectedHit(), hit)).isSameAs(hit);
+        }
+        assertCustomDurations(0, 0, 1);
+
+        int next = evidence == HitEvidence.REJECTED ? 3 : 1;
+        assertThat(spans).hasSize(next);
+        var reused = custom((q, k) -> copy).search("reuse");
+        assertThat(reused).isSameAs(copy).containsExactly(hit);
+        assertThat(reused.get(0)).isSameAs(hit);
+        assertThat(response.getKnowledgebaseEntries()).isSameAs(copy);
+        assertThat(hit.getContent()).isEqualTo("found");
+        assertThat(hit.getMetadata()).isSameAs(metadata);
+        assertThat(JSONUtil.toJson(response)).isEqualTo(serialized);
+        assertThat(opaque.reads).isZero();
+        assertThat(opaque.sizes).isZero();
+        assertThat(spans).hasSize(next + 1);
+        var current = spans.get(next);
+        assertThat(current.getSpanId()).isNotEqualTo(original.getSpanId());
+        switch (evidence) {
+            case UNKNOWN -> {
+                assertUnknown(current);
+                assertCustomDurations(1, 0, 1);
+            }
+            case REJECTED -> {
+                assertRejected(current);
+                assertCustomDurations(0, 1, 1);
+            }
+            case UNCHANGED, INDEPENDENT -> {
+                assertToolCopySuccess(current, "reuse", capture);
+                assertCustomDurations(0, 0, 2);
+            }
+        }
+
+        // The original export and the reader's earlier cumulative point stay intact.
+        assertThat(spans.get(0)).isSameAs(original);
+        assertThat(original.getAttributes()).isEqualTo(attributes);
+        assertToolCopySuccess(original, "original", capture);
+        assertThat(sample.getCount()).isOne();
+        assertThat(Math.round(sample.getSum() * 1e9)).isEqualTo(elapsed);
+        long currentElapsed = current.getEndEpochNanos() - current.getStartEpochNanos();
+        var backend = AttributeKey.stringKey("veadk.knowledge.backend");
+        for (var point : metric(RETRIEVAL_DURATION).getHistogramData().getPoints()) {
+            if (!"custom".equals(point.getAttributes().get(backend))) continue;
+            long expected =
+                    point.getAttributes().equals(sample.getAttributes()) ? elapsed : currentElapsed;
+            if (point.getCount() == 2) expected += currentElapsed;
+            assertThat(Math.round(point.getSum() * 1e9)).isEqualTo(expected);
+        }
+    }
+
+    private static void assertToolCopySuccess(SpanData span, String query, boolean capture) {
+        assertKnown(span, 1);
+        var attrs = span.getAttributes();
+        assertThat(attrs.get(AttributeKey.stringKey("gen_ai.retrieval.query.text")))
+                .isEqualTo(capture ? query : null);
+        var docs = attrs.get(AttributeKey.stringKey("gen_ai.retrieval.documents"));
+        if (capture) assertThat(docs).contains("found", "match").doesNotContain("untouched");
+        else assertThat(docs).isNull();
     }
 
     @Test
