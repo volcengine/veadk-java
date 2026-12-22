@@ -2,6 +2,7 @@
 package com.volcengine.veadk.knowledgebase.backends.viking;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.junit.jupiter.api.Assertions.assertAll;
 
 import com.google.common.util.concurrent.Uninterruptibles;
 import com.volcengine.model.response.RawResponse;
@@ -1770,6 +1771,11 @@ class KnowledgeTelemetryTest {
     }
 
     private void assertCustomDurations(long unknown, long rejected, long success) {
+        assertCustomDurations(unknown, rejected, success, "VikingBusinessError");
+    }
+
+    private void assertCustomDurations(
+            long unknown, long rejected, long success, String rejection) {
         var backend = AttributeKey.stringKey("veadk.knowledge.backend");
         var outcome = AttributeKey.stringKey("veadk.retrieval.outcome");
         var error = AttributeKey.stringKey("error.type");
@@ -1786,7 +1792,7 @@ class KnowledgeTelemetryTest {
         }
         var expected = new java.util.HashMap<String, Long>();
         if (unknown > 0) expected.put("unknown", unknown);
-        if (rejected > 0) expected.put("VikingBusinessError", rejected);
+        if (rejected > 0) expected.put(rejection, rejected);
         if (success > 0) expected.put("success", success);
         assertThat(counts).containsExactlyInAnyOrderEntriesOf(expected);
     }
@@ -1834,10 +1840,11 @@ class KnowledgeTelemetryTest {
     }
 
     private static void assertRejected(SpanData span) {
+        assertRejected(span, "VikingBusinessError");
+    }
+
+    private static void assertRejected(SpanData span, String error) {
         var attrs = span.getAttributes();
-        assertThat(span.getStatus().getStatusCode()).isEqualTo(StatusCode.ERROR);
-        assertThat(attrs.get(AttributeKey.stringKey("error.type")))
-                .isEqualTo("VikingBusinessError");
         assertThat(attrs.toString())
                 .doesNotContain(
                         "veadk.retrieval.outcome",
@@ -1845,6 +1852,8 @@ class KnowledgeTelemetryTest {
                         "gen_ai.retrieval.documents",
                         "veadk.retrieval.result_count",
                         "found");
+        assertThat(span.getStatus().getStatusCode()).isEqualTo(StatusCode.ERROR);
+        assertThat(attrs.get(AttributeKey.stringKey("error.type"))).isEqualTo(error);
     }
 
     private KnowledgebaseEntry rejectedHit() throws IOException {
@@ -2665,6 +2674,176 @@ class KnowledgeTelemetryTest {
         assertThat(opaque.sizes).isZero();
         assertCustomDurations(2, 5, 2);
         duration(CLIENT_DURATION, 1, "VikingBusinessError");
+    }
+
+    @Test
+    void emptyViewHistoryPreserves503() throws Exception {
+        checkEmptyView(true, false);
+    }
+
+    @Test
+    void emptyViewHistoryPreservesUnknown() throws Exception {
+        checkEmptyView(false, false);
+    }
+
+    @Test
+    @SetEnvironmentVariable(key = "ADK_CAPTURE_MESSAGE_CONTENT_IN_SPANS", value = "false")
+    void emptyViewHistoryPreserves503WithoutCapture() throws Exception {
+        checkEmptyView(true, false);
+    }
+
+    @Test
+    @SetEnvironmentVariable(key = "ADK_CAPTURE_MESSAGE_CONTENT_IN_SPANS", value = "false")
+    void emptyViewHistoryPreservesUnknownWithoutCapture() throws Exception {
+        checkEmptyView(false, false);
+    }
+
+    @Test
+    void emptyViewAliasPreserves503() throws Exception {
+        checkEmptyView(true, true);
+    }
+
+    @Test
+    void emptyViewAliasPreservesUnknown() throws Exception {
+        checkEmptyView(false, true);
+    }
+
+    @Test
+    @SetEnvironmentVariable(key = "ADK_CAPTURE_MESSAGE_CONTENT_IN_SPANS", value = "false")
+    void emptyViewAliasPreserves503WithoutCapture() throws Exception {
+        checkEmptyView(true, true);
+    }
+
+    @Test
+    @SetEnvironmentVariable(key = "ADK_CAPTURE_MESSAGE_CONTENT_IN_SPANS", value = "false")
+    void emptyViewAliasPreservesUnknownWithoutCapture() throws Exception {
+        checkEmptyView(false, true);
+    }
+
+    private void checkEmptyView(boolean rejected, boolean alias) throws Exception {
+        var opaque = new OpaqueHits();
+        var source =
+                rejected
+                        ? viking(() -> new RawResponse(null, 10005, null, null, 503))
+                                .search("viking")
+                        : KnowledgeTelemetry.forward(opaque, List.<KnowledgebaseEntry>of());
+        var root = KnowledgeTelemetry.<KnowledgebaseEntry>mutableResults();
+        root.add(new KnowledgebaseEntry("outside", Map.of()));
+        var view = root.subList(0, 0);
+        assertThat(KnowledgeTelemetry.forward(source, view)).isSameAs(view);
+        var result = alias ? view.subList(0, 0) : view;
+        var kb = custom((q, k) -> result);
+        List<KnowledgebaseEntry> shared = List.of();
+        int edits = 0;
+        int first = spans.size();
+        for (int target : alias ? List.of(0, 63, 64, 65) : List.of(63, 64, 65)) {
+            while (edits < target) {
+                root.set(0, new KnowledgebaseEntry("outside-" + ++edits, Map.of()));
+            }
+            int start = spans.size();
+            var direct = kb.search("sync-" + target);
+            var copy =
+                    kb.searchKnowledgebase("tool-" + target)
+                            .blockingGet()
+                            .getKnowledgebaseEntries();
+            assertThat(direct).isSameAs(result).isEmpty();
+            assertThat(copy).isEmpty();
+            for (var from : List.of(direct, copy)) {
+                var outer = custom((q, k) -> KnowledgeTelemetry.forward(from, shared));
+                assertThat(outer.search("forward-" + target)).isEmpty();
+            }
+            assertThat(spans).hasSize(start + 4);
+            int total = spans.size() - first;
+            assertAll(
+                    "after " + target + " root replacements",
+                    () ->
+                            assertThat(spans.subList(start, start + 4))
+                                    .allSatisfy(
+                                            span -> {
+                                                if (rejected) assertRejected(span, "503");
+                                                else assertUnknown(span);
+                                            }),
+                    () ->
+                            assertCustomDurations(
+                                    rejected ? 0 : total, rejected ? total : 0, 0, "503"));
+        }
+        assertThat(opaque.reads).isZero();
+        assertThat(opaque.sizes).isZero();
+        if (rejected) duration(CLIENT_DURATION, 1, "503");
+        int expected = spans.size() - first;
+        var clean = custom((q, k) -> shared);
+        assertThat(clean.search("shared")).isSameAs(shared).isEmpty();
+        assertKnown(spans.get(spans.size() - 1), 0);
+        assertThat(clean.searchKnowledgebase("clean").blockingGet().getKnowledgebaseEntries())
+                .isEmpty();
+        assertKnown(spans.get(spans.size() - 1), 0);
+        assertCustomDurations(rejected ? 0 : expected, rejected ? expected : 0, 2, "503");
+    }
+
+    @Test
+    void emptyViewAliasEditsReplaceTheInheritedFailure() throws Exception {
+        var failure = viking(() -> new RawResponse(null, 10005, null, null, 503)).search("viking");
+        var root = KnowledgeTelemetry.<KnowledgebaseEntry>mutableResults();
+        root.add(new KnowledgebaseEntry("outside", Map.of()));
+        var view = KnowledgeTelemetry.forward(failure, root.subList(1, 1));
+        for (int i = 0; i < 65; i++) root.set(0, root.get(0));
+        var alias = view.subList(0, 0);
+        var kb = custom((q, k) -> alias);
+        assertThat(kb.search("failed")).isSameAs(alias).isEmpty();
+        assertRejected(spans.get(2), "503");
+        var inserted = new KnowledgebaseEntry("unverified", Map.of());
+        alias.add(inserted);
+        assertThat(kb.search("added")).containsExactly(inserted);
+        assertUnknown(spans.get(3));
+        var cache = KnowledgeTelemetry.independentHit(new KnowledgebaseEntry("cached", Map.of()));
+        root.set(1, cache);
+        assertThat(kb.search("cached")).containsExactly(cache);
+        assertKnown(spans.get(4), 1);
+        assertThat(alias.remove(0)).isSameAs(cache);
+        assertThat(kb.search("cleared")).isSameAs(alias).isEmpty();
+        assertKnown(spans.get(5), 0);
+        assertThat(view).isEmpty();
+        assertCustomDurations(1, 1, 2, "503");
+    }
+
+    @Test
+    void emptyViewSuccessfulZeroHitsAndIndependentCache() throws Exception {
+        checkSuccessfulEmptyView(true);
+    }
+
+    @Test
+    @SetEnvironmentVariable(key = "ADK_CAPTURE_MESSAGE_CONTENT_IN_SPANS", value = "false")
+    void emptyViewSuccessfulZeroHitsAndIndependentCacheWithoutCapture() throws Exception {
+        checkSuccessfulEmptyView(false);
+    }
+
+    private void checkSuccessfulEmptyView(boolean capture) throws Exception {
+        var zero = viking(() -> ok("{}")).search("no-hits");
+        var root = KnowledgeTelemetry.<KnowledgebaseEntry>mutableResults();
+        root.add(new KnowledgebaseEntry("outside", Map.of()));
+        var view = root.subList(0, 0);
+        var cache = KnowledgeTelemetry.independent(root.subList(1, 1), 0);
+        KnowledgeTelemetry.forward(zero, view);
+        for (int i = 0; i < 65; i++) root.set(0, root.get(0));
+        for (var batch : List.of(view, cache)) {
+            var alias = batch.subList(0, 0);
+            var kb = custom((q, k) -> alias);
+            assertThat(kb.search("zero")).isSameAs(alias).isEmpty();
+            assertThat(kb.searchKnowledgebase("zero").blockingGet().getKnowledgebaseEntries())
+                    .isEmpty();
+        }
+        assertThat(spans).hasSize(6);
+        assertKnown(spans.get(1), 0);
+        for (var span : spans.subList(2, 6)) {
+            assertKnown(span, 0);
+            var attrs = span.getAttributes();
+            assertThat(attrs.get(AttributeKey.stringKey("gen_ai.retrieval.query.text")))
+                    .isEqualTo(capture ? "zero" : null);
+            assertThat(attrs.get(AttributeKey.stringKey("gen_ai.retrieval.documents")))
+                    .isEqualTo(capture ? "[]" : null);
+        }
+        assertCustomDurations(0, 0, 4);
+        duration(CLIENT_DURATION, 1, null);
     }
 
     @Test

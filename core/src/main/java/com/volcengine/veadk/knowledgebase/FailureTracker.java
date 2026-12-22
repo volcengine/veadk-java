@@ -30,6 +30,7 @@ final class FailureTracker {
     // Bound both the work and the temporary identity map for explicit adapter
     // transfers. This is separate from the number of hits eligible for preview.
     private static final int MAX_PROOF_HITS = Long.SIZE;
+    private static final int MAX_VIEW_EDITS = 64;
 
     // Raw records and integration DTOs cannot carry our transient fields. The
     // value holds only provenance, never the weak identity key or a span.
@@ -107,6 +108,7 @@ final class FailureTracker {
         // never hits or references to views, and bound the history and lookup.
         private int[] edits;
         private long revision;
+        private long lastStructuralEdit;
 
         @Override
         public Outcome origin() {
@@ -123,7 +125,10 @@ final class FailureTracker {
         }
 
         private void invalidate(int index) {
-            if (edits != null) edits[(int) (revision++ % edits.length)] = index;
+            if (edits != null) {
+                if (index < 0) lastStructuralEdit = ++revision;
+                else edits[(int) (revision++ % edits.length)] = index;
+            }
             // An edit can expose an unchecked tail. Require evidence from the
             // surviving entries instead of treating them as a new clean list.
             edited = !data.isEmpty() && (edited || origin != null || edits != null);
@@ -173,7 +178,9 @@ final class FailureTracker {
 
         @Override
         public List<E> subList(int from, int to) {
-            return new ResultView<>(this, from, super.subList(from, to));
+            var child = new ResultView<>(this, from, super.subList(from, to));
+            if (origin != null && from == 0 && to == size()) child.setOrigin(origin);
+            return child;
         }
 
         @Override
@@ -204,21 +211,23 @@ final class FailureTracker {
 
         @Override
         public void setOrigin(Outcome origin) {
-            if (root.edits == null) root.edits = new int[MAX_PROOF_HITS];
+            if (root.edits == null) root.edits = new int[MAX_VIEW_EDITS];
             revision = root.revision;
             this.origin = origin;
         }
 
         @Override
         public Outcome origin() {
-            if (origin == null) return null;
-            // A structural change (-1) affects every surviving ancestor. A set
-            // through any alias affects just views containing that root index.
+            if (origin == null || root.lastStructuralEdit > revision) return null;
+            // Without a structural change, no set can have touched an empty
+            // range, even after the replacement history has wrapped.
+            if (view.isEmpty()) return origin;
+            // A set through any alias affects just views containing that root index.
             long changes = root.revision - revision;
             if (changes > root.edits.length) return null;
             for (int i = 0; i < changes; i++) {
                 int index = root.edits[(int) ((revision + i) % root.edits.length)];
-                if (index < 0 || (index >= offset && index < offset + view.size())) return null;
+                if (index >= offset && index < offset + view.size()) return null;
             }
             return origin;
         }
@@ -230,7 +239,14 @@ final class FailureTracker {
 
         @Override
         public List<E> subList(int from, int to) {
-            return new ResultView<>(root, offset + from, view.subList(from, to));
+            var child = new ResultView<>(root, offset + from, view.subList(from, to));
+            if (from == 0 && to == view.size()) {
+                // A full alias inherits the original registration, including its
+                // age. Creating an alias must never renew expired evidence.
+                child.origin = origin;
+                child.revision = revision;
+            }
+            return child;
         }
 
         @Override

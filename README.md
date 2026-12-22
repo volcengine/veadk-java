@@ -459,13 +459,20 @@ user metadata and serialized entries. Use a fresh list for each composition.
   already available to the adapter. Lazy documents stay unread. For large
   in-memory results, use an immutable list or build the result with
   `KnowledgeTelemetry.mutableResults()` and call `independent` after filling it.
-  Edits invalidate successful and failed batch outcomes, including for
-  affected `subList` views. A replacement through the root or an overlapping
-  view counts as an edit even when the size stays the same. A filter that
-  removes nothing preserves the evidence. When a view's evidence expires,
-  telemetry checks at most 64 remaining hits in memory and previews at most
-  20 on success. An unverified tail stays unknown. An ordinary mutable list
-  cannot prove that its tail is unchanged.
+  An ordinary mutable list cannot prove that its tail is unchanged.
+- A full `subList(0, size())` of a `mutableResults()` list or its view
+  inherits the registered outcome and the root revision at registration.
+  Inserting or removing members invalidates that evidence for the list and
+  affected views. A filter that removes nothing leaves it intact.
+  Replacements through the root or any overlapping view invalidate evidence
+  for the affected range even if the size stays the same.
+  For a nonempty view, telemetry can check up to 64 root edits since
+  registration. Beyond that window it discards the batch evidence. An empty
+  view cannot be affected by `set`, so it retains its success, failure or
+  unknown outcome until a structural edit, even after more than 64 replacements.
+  When evidence expires, telemetry checks up to 64 remaining hits already in
+  memory. An unverified tail stays unknown. Content previews are limited to
+  20 hits on success.
 
 Viking keeps metadata as
 `Map<String, String>` and fills missing `id` and `score` from `point_id` and
