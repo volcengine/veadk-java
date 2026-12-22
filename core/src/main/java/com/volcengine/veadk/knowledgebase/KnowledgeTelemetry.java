@@ -31,6 +31,9 @@ public final class KnowledgeTelemetry implements AutoCloseable {
             List.of(
                     0.01, 0.02, 0.04, 0.08, 0.16, 0.32, 0.64, 1.28, 2.56, 5.12, 10.24, 20.48, 40.96,
                     81.92);
+    // Sampling and meter initialization can block past the cancellation time.
+    // Start both clocks before registering the observation with the execution.
+    private final Instant startTime = Instant.now();
     private final long started = System.nanoTime();
     private final AtomicBoolean ended = new AtomicBoolean();
     private final Retrieval owner;
@@ -128,6 +131,7 @@ public final class KnowledgeTelemetry implements AutoCloseable {
                         tracer.spanBuilder(client ? CLIENT : "retrieval")
                                 .setSpanKind(client ? SpanKind.CLIENT : SpanKind.INTERNAL)
                                 .setParent(parent)
+                                .setStartTimestamp(startTime)
                                 .setAllAttributes(initial)
                                 .startSpan();
                 // A no-op tracer may return the parent. Never change or end the caller's span.
@@ -200,7 +204,7 @@ public final class KnowledgeTelemetry implements AutoCloseable {
         return FailureTracker.VIKING.convert(source, converted);
     }
 
-    /** Mutable storage for SDK results whose success evidence expires on edits. */
+    /** Mutable storage for SDK results whose batch provenance expires on edits. */
     public static <E> List<E> mutableResults() {
         return new FailureTracker.MutableResults<>();
     }

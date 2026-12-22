@@ -16,6 +16,7 @@ import com.volcengine.veadk.utils.JSONUtil;
 import io.opentelemetry.api.GlobalOpenTelemetry;
 import io.opentelemetry.api.baggage.Baggage;
 import io.opentelemetry.api.common.AttributeKey;
+import io.opentelemetry.api.common.Attributes;
 import io.opentelemetry.api.trace.Span;
 import io.opentelemetry.api.trace.SpanKind;
 import io.opentelemetry.api.trace.StatusCode;
@@ -36,10 +37,12 @@ import io.opentelemetry.sdk.trace.ReadWriteSpan;
 import io.opentelemetry.sdk.trace.ReadableSpan;
 import io.opentelemetry.sdk.trace.SdkTracerProvider;
 import io.opentelemetry.sdk.trace.SpanProcessor;
+import io.opentelemetry.sdk.trace.data.LinkData;
 import io.opentelemetry.sdk.trace.data.SpanData;
 import io.opentelemetry.sdk.trace.export.SimpleSpanProcessor;
 import io.opentelemetry.sdk.trace.export.SpanExporter;
 import io.opentelemetry.sdk.trace.samplers.Sampler;
+import io.opentelemetry.sdk.trace.samplers.SamplingResult;
 import io.reactivex.rxjava3.schedulers.Schedulers;
 import java.io.IOException;
 import java.io.UncheckedIOException;
@@ -1047,6 +1050,202 @@ class KnowledgeTelemetryTest {
                 .isEqualTo("503");
     }
 
+    private static List<KnowledgebaseEntry> successfulBatch() {
+        var hits =
+                java.util.stream.IntStream.range(0, 21)
+                        .mapToObj(i -> new KnowledgebaseEntry("cache-" + i, Map.of()))
+                        .toList();
+        return KnowledgeTelemetry.independent(hits, hits.size());
+    }
+
+    @Test
+    void completeReorderTracksTheDestinationUntilItsNextEdit() throws Exception {
+        var source = successfulBatch();
+        var target = KnowledgeTelemetry.<KnowledgebaseEntry>mutableResults();
+        target.addAll(source);
+        Collections.reverse(target);
+        var snapshot = KnowledgeTelemetry.forward(source, List.copyOf(target));
+        var outer = custom((q, k) -> q.equals("snapshot") ? snapshot : target);
+        assertThat(outer.search("snapshot")).isSameAs(snapshot);
+        assertKnown(spans.get(0), 21);
+        assertThat(KnowledgeTelemetry.forward(source, target)).isSameAs(target);
+        assertThat(outer.search("mutable")).containsExactlyElementsOf(snapshot);
+        assertKnown(spans.get(1), 21);
+        assertThat(spans.get(1).getAttributes().toString()).contains("cache-20");
+        var rejected = rejectedHit();
+        var previous = target.set(20, rejected);
+        assertThat(outer.search("edited").get(20)).isSameAs(rejected);
+        assertUnknown(spans.get(4));
+        KnowledgeTelemetry.forward(List.of(rejected), target);
+        assertThat(outer.search("confirmed").get(20)).isSameAs(rejected);
+        assertRejected(spans.get(5));
+        target.set(20, previous);
+        assertThat(outer.search("restored")).containsExactlyElementsOf(snapshot);
+        assertUnknown(spans.get(6));
+        KnowledgeTelemetry.forward(source, target);
+        assertThat(outer.search("recertified")).isSameAs(target);
+        assertKnown(spans.get(7), 21);
+        assertCustomDurations(2, 1, 3);
+    }
+
+    @Test
+    void completeReorderRequiresTheSameHitsIncludingMultiplicity() throws Exception {
+        var source = successfulBatch();
+        var duplicate = KnowledgeTelemetry.<KnowledgebaseEntry>mutableResults();
+        duplicate.addAll(source);
+        duplicate.set(20, source.get(0));
+        var copy = KnowledgeTelemetry.forward(source, List.copyOf(duplicate));
+        assertThat(custom((q, k) -> copy).search("duplicate")).isSameAs(copy);
+        assertUnknown(spans.get(0));
+        KnowledgeTelemetry.forward(source, duplicate);
+        assertThat(custom((q, k) -> duplicate).search("mutable")).isSameAs(duplicate);
+        assertUnknown(spans.get(1));
+    }
+
+    @Test
+    void editedVikingRejectionFollowsRetainedRawHits() throws Exception {
+        checkEditedViking(false);
+    }
+
+    @Test
+    void editedVikingRejectionReplacedThroughSubList() throws Exception {
+        checkEditedViking(true);
+    }
+
+    private void checkEditedViking(boolean view) throws Exception {
+        var raw =
+                wrapper(() -> ok(HIT.replace("\"code\":0", "\"code\":42")))
+                        .searchKnowledge("fixture", "failed", 1, null, false, 0);
+        var cached =
+                wrapper(() -> ok(HIT.replace("found", "accepted")))
+                        .searchKnowledge("fixture", "cache", 1, null, false, 0)
+                        .get(0);
+        var outer =
+                custom(
+                        (q, k) -> {
+                            var rebuilt =
+                                    raw.stream()
+                                            .map(
+                                                    hit ->
+                                                            KnowledgeTelemetry.forwardHit(
+                                                                    hit,
+                                                                    new KnowledgebaseEntry(
+                                                                            hit.getContent(),
+                                                                            hit.getMetadata())))
+                                            .toList();
+                            return KnowledgeTelemetry.forward(raw, rebuilt);
+                        });
+        assertThat(outer.search("original").get(0).getContent()).isEqualTo("found");
+        assertRejected(spans.get(2));
+        var rejected = (view ? raw.subList(0, 1) : raw).set(0, cached);
+        assertThat(outer.search("replacement").get(0).getMetadata()).isSameAs(cached.getMetadata());
+        assertKnown(spans.get(3), 1);
+        assertThat(spans.get(3).getAttributes().toString())
+                .contains("accepted")
+                .doesNotContain("found");
+        raw.add(rejected);
+        assertThat(outer.search("retained")).hasSize(2);
+        assertRejected(spans.get(4));
+        assertCustomDurations(0, 2, 1);
+        assertRejected(spans.get(0));
+        assertThat(spans.get(0).getName()).isEqualTo(CLIENT);
+        assertThat(spans.get(0).getAttributes().toString())
+                .doesNotContain("veadk.knowledge.viking.response");
+    }
+
+    @Test
+    void editedVikingDirectMutableListDropsObsoleteNegativeEvidence() throws Exception {
+        var rejected = rejectedHit();
+        var success = viking(() -> ok(HIT.replace("found", "accepted"))).search("cache").get(0);
+        var batch = KnowledgeTelemetry.<KnowledgebaseEntry>mutableResults();
+        batch.add(rejected);
+        KnowledgeTelemetry.forward(List.of(rejected), batch);
+        var outer = custom((q, k) -> batch);
+        assertThat(outer.search("before")).isSameAs(batch);
+        assertRejected(spans.get(4));
+        batch.set(0, success);
+        assertThat(outer.search("after")).containsExactly(success);
+        assertKnown(spans.get(5), 1);
+        batch.add(rejected);
+        assertThat(outer.search("again")).containsExactly(success, rejected);
+        assertRejected(spans.get(6));
+        batch.addAll(successfulBatch());
+        batch.subList(0, 2).clear();
+        assertThat(outer.search("after-range")).hasSize(21);
+        assertUnknown(spans.get(7));
+        assertCustomDurations(1, 2, 1);
+    }
+
+    @Test
+    void batchEditsCannotCertifyUnregisteredTailAfterDroppingKnownPrefix() throws Exception {
+        var batch = KnowledgeTelemetry.<KnowledgebaseEntry>mutableResults();
+        batch.addAll(successfulBatch().subList(0, 20));
+        var lost = new KnowledgebaseEntry("found", Map.of());
+        batch.add(lost);
+        var parent = new PagedResults(lost);
+        KnowledgeTelemetry.forward(parent, batch);
+        batch.subList(0, 20).clear();
+        var outer = custom((q, k) -> batch);
+        assertThat(outer.search("tail")).containsExactly(lost);
+        assertUnknown(spans.get(0));
+        var verified =
+                KnowledgeTelemetry.independent(List.of(new KnowledgebaseEntry("safe", Map.of())), 1)
+                        .get(0);
+        batch.set(0, verified);
+        assertThat(outer.search("cache")).containsExactly(verified);
+        assertKnown(spans.get(1), 1);
+        assertThat(parent.reads).isZero();
+    }
+
+    @Test
+    void completeReorderPreservesVerifiedConversionsAndRepeatedIdentities() throws Exception {
+        String hits = String.join(",", Collections.nCopies(21, "{\"content\":\"accepted\"}"));
+        var raw =
+                wrapper(() -> ok("{\"code\":0,\"data\":{\"result_list\":[" + hits + "]}}"))
+                        .searchKnowledge("fixture", "inner", 21, null, false, 0);
+        var converted = KnowledgeTelemetry.<KnowledgebaseEntry>mutableResults();
+        for (var hit : raw)
+            converted.add(
+                    KnowledgeTelemetry.forwardHit(
+                            hit, new KnowledgebaseEntry(hit.getContent(), hit.getMetadata())));
+        Collections.reverse(converted);
+        KnowledgeTelemetry.forward(raw, converted);
+        assertThat(custom((q, k) -> converted).search("converted")).hasSize(21);
+        assertKnown(spans.get(1), 21);
+        var duplicate = converted.get(0);
+        var repeated = KnowledgeTelemetry.independent(Collections.nCopies(21, duplicate), 21);
+        var fresh = KnowledgeTelemetry.<KnowledgebaseEntry>mutableResults();
+        fresh.addAll(repeated);
+        KnowledgeTelemetry.forward(repeated, fresh);
+        assertThat(custom((q, k) -> fresh).search("repeated").get(20)).isSameAs(duplicate);
+        assertKnown(spans.get(2), 21);
+    }
+
+    @Test
+    void batchEditsInvalidatePositiveAndNegativeEvidence() throws Exception {
+        var batch = KnowledgeTelemetry.<KnowledgebaseEntry>mutableResults();
+        var rejected = rejectedHit();
+        batch.add(rejected);
+        batch.addAll(successfulBatch());
+        KnowledgeTelemetry.forward(List.of(rejected), batch);
+        var outer = custom((q, k) -> batch);
+        batch.subList(0, 1).clear();
+        assertThat(outer.search("remainder")).hasSize(21);
+        assertUnknown(spans.get(2));
+        KnowledgeTelemetry.independent(batch, 21);
+        assertThat(outer.search("certified")).isSameAs(batch);
+        assertKnown(spans.get(3), 21);
+        batch.subList(5, 5).clear();
+        assertThat(outer.search("noop")).isSameAs(batch);
+        assertKnown(spans.get(4), 21);
+        batch.clear();
+        assertThat(outer.search("empty")).isEmpty();
+        assertKnown(spans.get(5), 0);
+        batch.addAll(successfulBatch());
+        assertThat(outer.search("refilled")).hasSize(21);
+        assertUnknown(spans.get(6));
+    }
+
     @Test
     void openSearchSameSizeEditCannotRevalidateThroughForward() throws Exception {
         checkMutableResult(true);
@@ -1092,21 +1291,57 @@ class KnowledgeTelemetryTest {
         assertCustomDurations(1, 1, 2);
     }
 
+    private enum ClientGate {
+        SAMPLER,
+        ON_START,
+        TRANSPORT
+    }
+
+    @Test
+    void cancelDuringClientSamplingKeepsSpanAndDurationConsistent() throws Exception {
+        checkBareClientCancellation(ClientGate.SAMPLER);
+    }
+
     @Test
     void cancelDuringClientSpanStartUsesOriginalCancellationTime() throws Exception {
-        checkBareClientCancellation(true);
+        checkBareClientCancellation(ClientGate.ON_START);
     }
 
     @Test
     void bareClientRemainsCancellableWhenItsMiddleSearchReturns() throws Exception {
-        checkBareClientCancellation(false);
+        checkBareClientCancellation(ClientGate.TRANSPORT);
     }
 
-    private void checkBareClientCancellation(boolean pauseOnStart) throws Exception {
+    private void checkBareClientCancellation(ClientGate phase) throws Exception {
+        boolean pauseOnStart = phase != ClientGate.TRANSPORT;
         var entered = new CountDownLatch(1);
         var resumeStart = new CountDownLatch(1);
         var outerEnded = new CountDownLatch(2);
-        if (pauseOnStart) {
+        if (phase == ClientGate.SAMPLER) {
+            install(
+                    new Sampler() {
+                        @Override
+                        public SamplingResult shouldSample(
+                                Context parent,
+                                String traceId,
+                                String name,
+                                SpanKind kind,
+                                Attributes attributes,
+                                List<LinkData> links) {
+                            if (name.equals(CLIENT)) {
+                                entered.countDown();
+                                Uninterruptibles.awaitUninterruptibly(resumeStart);
+                            }
+                            return SamplingResult.recordAndSample();
+                        }
+
+                        @Override
+                        public String getDescription() {
+                            return "block-client-before-start";
+                        }
+                    },
+                    true);
+        } else if (phase == ClientGate.ON_START) {
             cleanup();
             var gate =
                     new SpanProcessor() {
@@ -1214,8 +1449,22 @@ class KnowledgeTelemetryTest {
                             .findFirst()
                             .orElseThrow();
             assertThat(cancelled.getStatus().getStatusCode()).isEqualTo(StatusCode.ERROR);
-            if (pauseOnStart)
+            if (pauseOnStart) {
                 assertThat(cancelled.getEndEpochNanos()).isEqualTo(spans.get(1).getEndEpochNanos());
+                var duration =
+                        metric(CLIENT_DURATION)
+                                .getHistogramData()
+                                .getPoints()
+                                .iterator()
+                                .next()
+                                .getSum();
+                var elapsed = cancelled.getEndEpochNanos() - cancelled.getStartEpochNanos();
+                assertThat(duration).isPositive();
+                assertThat(elapsed)
+                        .as("span nanos with histogram seconds %s", duration)
+                        .isNotNegative();
+                assertThat(Math.abs(elapsed / 1e9 - duration)).isLessThan(0.01);
+            }
             assertThat(cancelled.getAttributes().get(AttributeKey.stringKey("error.type")))
                     .isEqualTo("CancellationException");
             assertThat(cancelled.getAttributes().toString())
@@ -1532,15 +1781,11 @@ class KnowledgeTelemetryTest {
             else key = "success";
             assertThat(counts.put(key, point.getCount())).isNull();
         }
-        assertThat(counts)
-                .containsExactlyInAnyOrderEntriesOf(
-                        Map.of(
-                                "unknown",
-                                unknown,
-                                "VikingBusinessError",
-                                rejected,
-                                "success",
-                                success));
+        var expected = new java.util.HashMap<String, Long>();
+        if (unknown > 0) expected.put("unknown", unknown);
+        if (rejected > 0) expected.put("VikingBusinessError", rejected);
+        if (success > 0) expected.put("success", success);
+        assertThat(counts).containsExactlyInAnyOrderEntriesOf(expected);
     }
 
     private static final class OpaqueHits extends java.util.AbstractList<KnowledgebaseEntry> {
@@ -1634,6 +1879,94 @@ class KnowledgeTelemetryTest {
         throughIterator.add(rejected);
         assertThat(throughIterator.remove(21)).isSameAs(rejected);
         assertThat(throughIterator).hasSize(21);
+    }
+
+    private record RawHit(String text) {}
+
+    private KnowledgebaseEntry selectRawTail(Object hit, String text) throws IOException {
+        var reads = new AtomicInteger();
+        var parent =
+                new java.util.AbstractList<Object>() {
+                    @Override
+                    public int size() {
+                        return 21;
+                    }
+
+                    @Override
+                    public Object get(int index) {
+                        reads.incrementAndGet();
+                        return index == 20 ? hit : new RawHit("cache");
+                    }
+                };
+        var retained = parent.get(20);
+        var selected = KnowledgeTelemetry.forward(parent, List.of(retained));
+        assertThat(selected.get(0)).isSameAs(hit);
+        var rebuilt = new KnowledgebaseEntry(text, Map.of("user", "untouched"));
+        var result =
+                custom((q, k) -> List.of(KnowledgeTelemetry.forwardHit(selected.get(0), rebuilt)))
+                        .search("raw-query");
+        assertThat(reads.get()).isOne();
+        assertThat(result).containsExactly(rebuilt);
+        assertThat(rebuilt.getContent()).isEqualTo(text);
+        assertThat(rebuilt.getMetadata()).containsExactlyEntriesOf(Map.of("user", "untouched"));
+        assertThat(JSONUtil.toJson(rebuilt))
+                .doesNotContain("retrievalOrigin", "convertedFrom", "unknown");
+        return rebuilt;
+    }
+
+    @Test
+    void opaqueRawRecordSelectionKeepsUnknown() throws Exception {
+        checkRawSelection(new RawHit("found"), true);
+    }
+
+    @Test
+    void opaqueRawIntegrationSelectionKeepsUnknown() throws Exception {
+        checkRawSelection(
+                new com.volcengine.veadk.integration.vikingknowledgebase.KnowledgebaseEntry(
+                        "found", Map.of()),
+                true);
+    }
+
+    @Test
+    @SetEnvironmentVariable(key = "ADK_CAPTURE_MESSAGE_CONTENT_IN_SPANS", value = "false")
+    void opaqueRawSelectionWithoutCapture() throws Exception {
+        checkRawSelection(new RawHit("found"), false);
+    }
+
+    @Test
+    void opaqueRawPriorConversionIsNotProofOfSuccess() throws Exception {
+        var converted =
+                KnowledgeTelemetry.forwardHit(
+                        new RawHit("found"), new KnowledgebaseEntry("found", Map.of()));
+        checkRawSelection(converted, true);
+    }
+
+    private void checkRawSelection(Object raw, boolean capture) throws Exception {
+        var rejected =
+                wrapper(() -> ok(HIT.replace("\"code\":0", "\"code\":42")))
+                        .searchKnowledge("fixture", "inner", 1, null, false, 0)
+                        .get(0);
+        var success =
+                wrapper(() -> ok(HIT.replace("found", "accepted")))
+                        .searchKnowledge("fixture", "inner", 1, null, false, 0)
+                        .get(0);
+        var lost = selectRawTail(raw, rejected.getContent());
+        assertUnknown(spans.get(2));
+        var second =
+                KnowledgeTelemetry.forwardHit(
+                        lost, new KnowledgebaseEntry(lost.getContent(), lost.getMetadata()));
+        assertThat(custom((q, k) -> List.of(second)).search("second")).containsExactly(second);
+        assertUnknown(spans.get(3));
+        selectRawTail(rejected, rejected.getContent());
+        assertRejected(spans.get(4));
+        selectRawTail(success, success.getContent());
+        assertKnown(spans.get(5), 1);
+        var cache = successfulBatch().get(20);
+        selectRawTail(cache, cache.getContent());
+        assertKnown(spans.get(6), 1);
+        assertThat(spans.get(5).getAttributes().toString().contains("accepted")).isEqualTo(capture);
+        assertThat(spans.get(6).getAttributes().toString().contains("cache-20")).isEqualTo(capture);
+        assertCustomDurations(2, 1, 2);
     }
 
     @Test

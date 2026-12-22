@@ -5,24 +5,27 @@ import com.google.common.collect.ForwardingList;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.Lists;
 import com.google.common.collect.MapMaker;
+import java.lang.ref.WeakReference;
 import java.util.AbstractList;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.IdentityHashMap;
 import java.util.LinkedList;
 import java.util.List;
 import java.util.RandomAccess;
 import java.util.Set;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Supplier;
 
 /** Rejections follow the result objects, even when a worker has no execution context. */
 final class FailureTracker {
     static final FailureTracker VIKING = new FailureTracker();
 
-    // Weak keys compare by identity. Only the rejection category outlives an execution,
-    // without retaining the response, its contents or its trace context.
-    private final ConcurrentMap<Object, AtomicReference<String>> failures =
+    // Raw records and integration DTOs cannot carry our transient fields. The
+    // value holds only provenance, never the weak identity key or a span.
+    private final ConcurrentMap<Object, Supplier<Outcome>> rawHits =
             new MapMaker().weakKeys().makeMap();
 
     // Provenance belongs to the exact returned list, never to the last Viking call.
@@ -58,12 +61,13 @@ final class FailureTracker {
                     LinkedList.class,
                     new ArrayList<>().subList(0, 0).getClass(),
                     Arrays.asList().getClass());
+    private static final Class<?> COPIES = Collections.nCopies(2, 0).getClass();
     private static final Set<Class<?>> IMMUTABLE =
             Set.copyOf(
                     List.of(
                             Collections.emptyList().getClass(),
                             Collections.singletonList(0).getClass(),
-                            Collections.nCopies(2, 0).getClass(),
+                            COPIES,
                             List.of().getClass(),
                             List.of(0).getClass(),
                             List.of(0, 1, 2).getClass(),
@@ -80,7 +84,16 @@ final class FailureTracker {
     // operations. ArrayList.modCount alone misses replacements such as set().
     static final class MutableResults<E> extends AbstractList<E> implements RandomAccess {
         private final ArrayList<E> data = new ArrayList<>();
-        private boolean certified;
+        // Both success and rejection belong to this exact version of the list.
+        private Outcome origin;
+        private boolean edited;
+
+        private void invalidate() {
+            // An edit can expose an unchecked tail. Require evidence from the
+            // surviving entries instead of treating them as a new clean list.
+            edited = !data.isEmpty() && (edited || origin != null);
+            origin = null;
+        }
 
         @Override
         public E get(int index) {
@@ -95,29 +108,51 @@ final class FailureTracker {
         @Override
         public E set(int index, E value) {
             E old = data.set(index, value);
-            certified = false;
+            invalidate();
             return old;
         }
 
         @Override
         public void add(int index, E value) {
             data.add(index, value);
-            certified = false;
+            invalidate();
             modCount++;
         }
 
         @Override
         public E remove(int index) {
             E old = data.remove(index);
-            certified = false;
+            invalidate();
             modCount++;
             return old;
+        }
+
+        @Override
+        protected void removeRange(int from, int to) {
+            // AbstractList.clear and its sublists otherwise shift the tail per item.
+            if (from == to) return;
+            data.subList(from, to).clear();
+            invalidate();
+            modCount++;
         }
     }
 
     private static boolean stable(List<?> result) {
-        if (result instanceof MutableResults<?> list) return list.certified;
-        return result instanceof ImmutableList<?> || IMMUTABLE.contains(result.getClass());
+        return result instanceof MutableResults<?>
+                || result instanceof ImmutableList<?>
+                || IMMUTABLE.contains(result.getClass());
+    }
+
+    private Outcome batchOrigin(List<?> list) {
+        return list instanceof MutableResults<?> batch ? batch.origin : sources.get(list);
+    }
+
+    private Outcome bind(List<?> list, Outcome origin) {
+        if (list instanceof MutableResults<?> batch) {
+            batch.origin = batch.origin == null ? origin : batch.origin.merge(origin);
+            return batch.origin;
+        }
+        return sources.merge(list, origin, Outcome::merge);
     }
 
     // A shared empty singleton cannot carry an individual call's outcome.
@@ -141,15 +176,20 @@ final class FailureTracker {
         if (result == null) return null;
         Outcome outcome = originOf(source);
         boolean inMemory = materialized(result);
-        if (inMemory && result.isEmpty()) {
+        if (inMemory && result.isEmpty() && !(result instanceof MutableResults<?>)) {
             return outcome.count() != null ? result : new MarkedEmpty<>(result, outcome);
         }
         // A rejected source proves failure anywhere. A clean source only certifies
         // a complete reorder, never additional hits or an opaque destination.
         if (outcome.count() != null && (!inMemory || outcome.count() != result.size()))
             return result;
-        Outcome merged = sources.merge(result, outcome, Outcome::merge);
-        if (merged.unknown()) rememberHits(result, Outcome.UNKNOWN);
+        if (outcome.count() != null
+                && outcome.count() > KnowledgePreview.MAX_HITS
+                && stable(result)) {
+            outcome = verifyReorder(source, result, outcome);
+        }
+        Outcome merged = bind(result, outcome);
+        if (merged.unknown()) rememberHits(result, Outcome.UNKNOWN, source);
         return result;
     }
 
@@ -161,62 +201,135 @@ final class FailureTracker {
         }
     }
 
-    // Only bind entries already available in memory. A known cache hit keeps
-    // its own provenance when an adapter mixes it with unverified DTOs.
-    private static void rememberHits(List<?> list, Outcome origin) {
+    private static Object convertedFrom(Object hit) {
+        return hit instanceof KnowledgebaseEntry entry && entry.convertedFrom != null
+                ? entry.convertedFrom.get()
+                : null;
+    }
+
+    // Only explicit transfers of a confirmed, fully materialized large batch
+    // need a permutation check. Neither a size match nor a clean preview is proof.
+    private Outcome verifyReorder(List<?> source, List<?> result, Outcome success) {
+        if (source == result) return success;
+        if (!stable(source)) return Outcome.UNKNOWN;
+        var remaining = new IdentityHashMap<Object, Integer>();
+        // nCopies can represent billions of occurrences with just one reference.
+        if (source.getClass() == COPIES) {
+            remaining.put(source.get(0), source.size());
+        } else {
+            for (var hit : source) remaining.merge(hit, 1, Integer::sum);
+        }
+        int occurrences = result.getClass() == COPIES ? result.size() : 1;
+        for (int i = 0; i < result.size(); i += occurrences) {
+            Object hit = result.get(i);
+            Outcome item = hitOrigin(hit);
+            if (item != null && item.error() != null) return item;
+            Object key = remaining.containsKey(hit) ? hit : convertedFrom(hit);
+            Integer copies = remaining.get(key);
+            if (copies == null || copies < occurrences || (item != null && item.unknown()))
+                return Outcome.UNKNOWN;
+            if (copies == occurrences) remaining.remove(key);
+            else remaining.put(key, copies - occurrences);
+        }
+        return remaining.isEmpty() ? success : Outcome.UNKNOWN;
+    }
+
+    private void rememberHits(List<?> list, Outcome origin, List<?> parent) {
         if (!materialized(list)) return;
-        int limit = Math.min(list.size(), KnowledgePreview.MAX_HITS);
+        // An explicit independent snapshot certifies every existing member,
+        // including hits that may later be selected beyond the preview window.
+        int limit =
+                origin == Outcome.VERIFIED_HIT && stable(list)
+                        ? list.size()
+                        : Math.min(list.size(), KnowledgePreview.MAX_HITS);
+        if (list.getClass() == COPIES) limit = Math.min(limit, 1);
         for (int i = 0; i < limit; i++) {
-            if (list.get(i) instanceof KnowledgebaseEntry entry && entry.retrievalOrigin == null)
-                entry.retrievalOrigin = origin;
+            Object hit = list.get(i);
+            if (hit == null || hitOrigin(hit) != null) continue;
+            // The unchecked tail of a materialized batch does not change an
+            // individually mapped, clean hit from its inspected prefix.
+            if (parent != null && retainedFromPrefix(parent, convertedFrom(hit))) continue;
+            rememberHit(hit, origin);
+        }
+    }
+
+    private boolean retainedFromPrefix(List<?> parent, Object original) {
+        if (!(original instanceof KnowledgebaseEntry entry)
+                || entry.convertedFrom != null
+                || parent instanceof MutableResults<?> batch && batch.edited
+                || !materialized(parent)
+                || batchOrigin(parent) != null
+                || parent.size() <= KnowledgePreview.MAX_HITS) return false;
+        for (int i = 0; i < KnowledgePreview.MAX_HITS; i++) {
+            if (parent.get(i) == original) return true;
+        }
+        return false;
+    }
+
+    private void rememberHit(Object hit, Outcome origin) {
+        if (hit instanceof KnowledgebaseEntry entry) {
+            if (entry.retrievalOrigin == null) entry.retrievalOrigin = origin;
+        } else if (hit != null) {
+            rawHits.putIfAbsent(hit, () -> origin);
         }
     }
 
     void independent(List<?> result, int count) {
         if (result == null) return;
-        if (result instanceof MutableResults<?> list) list.certified = count >= 0;
-        sources.put(result, count < 0 ? Outcome.UNKNOWN : Outcome.success(count));
-        rememberHits(result, count < 0 ? Outcome.UNKNOWN : Outcome.VERIFIED_HIT);
+        Outcome origin = count < 0 ? Outcome.UNKNOWN : Outcome.success(count);
+        if (result instanceof MutableResults<?> batch) batch.origin = origin;
+        else sources.put(result, origin);
+        rememberHits(result, count < 0 ? Outcome.UNKNOWN : Outcome.VERIFIED_HIT, null);
     }
 
     void transport(List<?> result, String error) {
         if (result == null) return;
         if (error == null) {
-            if (materialized(result)) independent(result, result.size());
-        } else if (materialized(result) && result.isEmpty()) {
+            // Parsing has already registered every raw hit.
+            if (materialized(result)) bind(result, Outcome.success(result.size()));
+        } else if (!(result instanceof MutableResults<?>)
+                && materialized(result)
+                && result.isEmpty()) {
             mark(result, error);
         } else {
-            sources.put(result, Outcome.rejected(error));
+            bind(result, Outcome.rejected(error));
         }
     }
 
     KnowledgebaseEntry convert(Object hit, KnowledgebaseEntry entry) {
         if (entry != null) {
             Outcome origin = hitOrigin(hit);
-            if (entry.retrievalOrigin == null) entry.retrievalOrigin = origin;
-            else entry.retrievalOrigin = entry.retrievalOrigin.merge(origin);
+            if (hit != null && hit != entry) entry.convertedFrom = new WeakReference<>(hit);
+            if (origin != null) {
+                if (entry.retrievalOrigin == null) entry.retrievalOrigin = origin;
+                else entry.retrievalOrigin = entry.retrievalOrigin.merge(origin);
+            }
         }
         return entry;
     }
 
     private Outcome hitOrigin(Object hit) {
         if (hit == null) return Outcome.UNKNOWN;
-        if (hit instanceof KnowledgebaseEntry entry)
-            return entry.retrievalOrigin == null ? Outcome.VERIFIED_HIT : entry.retrievalOrigin;
-        var rejection = failures.get(hit);
-        if (rejection == null) return Outcome.VERIFIED_HIT;
-        String error = rejection.get();
-        return error == null ? Outcome.VERIFIED_HIT : Outcome.rejected(error);
+        if (hit instanceof KnowledgebaseEntry entry) return entry.retrievalOrigin;
+        var origin = rawHits.get(hit);
+        // No registration is different from a confirmed successful SDK response.
+        return origin == null ? null : origin.get();
     }
 
     // Register each raw hit during parsing. A malformed later hit may reject
     // the entire response, without requiring a second pass over that response.
     void track(Object hit, AtomicReference<String> rejection) {
-        if (hit != null) failures.put(hit, rejection);
+        if (hit != null)
+            rawHits.put(
+                    hit,
+                    () -> {
+                        String error = rejection.get();
+                        return error == null ? Outcome.VERIFIED_HIT : Outcome.rejected(error);
+                    });
     }
 
     void mark(Object identity, String error) {
-        if (error == null) failures.remove(identity);
+        if (error == null) rawHits.remove(identity);
         else track(identity, new AtomicReference<>(error));
     }
 
@@ -235,9 +348,8 @@ final class FailureTracker {
                 E value = (E) hit;
                 builder.add(value);
                 Outcome item = hitOrigin(hit);
-                if (item.error() != null) origin = item;
-                if (hit instanceof KnowledgebaseEntry entry && entry.retrievalOrigin == null)
-                    entry.retrievalOrigin = Outcome.UNKNOWN;
+                if (item == null) rememberHit(hit, Outcome.UNKNOWN);
+                else if (item.error() != null) origin = item;
             }
             copy = builder.build();
         } else {
@@ -262,7 +374,7 @@ final class FailureTracker {
 
     <E> Outcome inspect(List<E> result, List<E> preview) {
         if (result == null) return Outcome.UNKNOWN;
-        Outcome origin = sources.get(result);
+        Outcome origin = batchOrigin(result);
         if (origin != null && origin.error() != null) return origin;
 
         if (result instanceof MarkedEmpty<E> empty) {
@@ -273,18 +385,23 @@ final class FailureTracker {
         int size = result.size();
         if (size == 0) {
             Outcome empty = hitOrigin(result);
-            if (empty.error() != null) return empty;
+            if (empty != null && empty.error() != null) return empty;
             return origin != null && origin.unknown() ? Outcome.UNKNOWN : Outcome.success(0);
         }
         // Check only references already in memory. A clean prefix cannot prove
         // that an unseen tail is clean, even if no failure occurred on this thread.
         boolean unknown = origin != null && origin.unknown();
+        boolean needsProof =
+                origin == null && result instanceof MutableResults<?> batch && batch.edited;
         for (int i = 0; i < Math.min(size, KnowledgePreview.MAX_HITS); i++) {
             E hit = result.get(i);
             if (hit != null) {
                 Outcome item = hitOrigin(hit);
-                if (item.error() != null) return item;
-                unknown |= item.unknown();
+                if (item == null) unknown |= needsProof;
+                else {
+                    if (item.error() != null) return item;
+                    unknown |= item.unknown();
+                }
             }
             if (preview != null) preview.add(hit);
         }
@@ -296,7 +413,7 @@ final class FailureTracker {
     }
 
     void clear() {
-        failures.clear();
+        rawHits.clear();
         sources.clear();
     }
 }
