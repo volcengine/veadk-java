@@ -461,7 +461,11 @@ user metadata and serialized entries. Use a fresh list for each composition.
   `KnowledgeTelemetry.mutableResults()` and call `independent` after filling it.
   An ordinary mutable list cannot prove that its tail is unchanged.
 - A full `subList(0, size())` of a `mutableResults()` list or its view
-  inherits the registered outcome and the root revision at registration.
+  shares the parent's batch evidence, even if created before `forward`.
+  Nested full views use the same registration. Creating a full view or
+  forwarding the same evidence to it leaves the edit history intact.
+  Partial ranges keep their own evidence.
+  Later registrations leave completed spans and immutable tool copies unchanged.
   Inserting or removing members invalidates that evidence for the list and
   affected views. A filter that removes nothing leaves it intact.
   Replacements through the root or any overlapping view invalidate evidence
@@ -471,8 +475,10 @@ user metadata and serialized entries. Use a fresh list for each composition.
   view cannot be affected by `set`, so it retains its success, failure or
   unknown outcome until a structural edit, even after more than 64 replacements.
   When evidence expires, telemetry checks up to 64 remaining hits already in
-  memory. An unverified tail stays unknown. Content previews are limited to
-  20 hits on success.
+  memory. A valid batch can certify a null member. During individual checks
+  a null member has no proof of its own, so the outcome stays unknown unless
+  a rejection is confirmed. An unverified tail also stays unknown. Content
+  previews are limited to 20 hits on success.
 
 Viking keeps metadata as
 `Map<String, String>` and fills missing `id` and `score` from `point_id` and

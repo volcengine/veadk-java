@@ -178,9 +178,8 @@ final class FailureTracker {
 
         @Override
         public List<E> subList(int from, int to) {
-            var child = new ResultView<>(this, from, super.subList(from, to));
-            if (origin != null && from == 0 && to == size()) child.setOrigin(origin);
-            return child;
+            return new ResultView<>(
+                    this, from, super.subList(from, to), from == 0 && to == size() ? this : null);
         }
 
         @Override
@@ -200,13 +199,17 @@ final class FailureTracker {
         private final MutableResults<E> root;
         private final int offset;
         private final List<E> view;
+        // Full aliases share one live registration, even if created before
+        // forward(). Partial ranges have their own evidence and edit window.
+        private final Tracked owner;
         private Outcome origin;
         private long revision;
 
-        ResultView(MutableResults<E> root, int offset, List<E> view) {
+        ResultView(MutableResults<E> root, int offset, List<E> view, Tracked fullRangeOf) {
             this.root = root;
             this.offset = offset;
             this.view = view;
+            this.owner = fullRangeOf == null ? this : fullRangeOf;
         }
 
         @Override
@@ -239,14 +242,13 @@ final class FailureTracker {
 
         @Override
         public List<E> subList(int from, int to) {
-            var child = new ResultView<>(root, offset + from, view.subList(from, to));
-            if (from == 0 && to == view.size()) {
-                // A full alias inherits the original registration, including its
-                // age. Creating an alias must never renew expired evidence.
-                child.origin = origin;
-                child.revision = revision;
-            }
-            return child;
+            // Use the range owner directly. Nesting neither builds a lookup
+            // chain nor renews the original registration.
+            return new ResultView<>(
+                    root,
+                    offset + from,
+                    view.subList(from, to),
+                    from == 0 && to == view.size() ? owner : null);
         }
 
         @Override
@@ -276,12 +278,19 @@ final class FailureTracker {
                 || IMMUTABLE.contains(result.getClass());
     }
 
+    private static Tracked registration(List<?> list) {
+        if (list instanceof ResultView<?> view) return view.owner;
+        return list instanceof MutableResults<?> root ? root : null;
+    }
+
     private Outcome batchOrigin(List<?> list) {
-        return list instanceof Tracked batch ? batch.origin() : sources.get(list);
+        Tracked batch = registration(list);
+        return batch != null ? batch.origin() : sources.get(list);
     }
 
     private void bind(List<?> list, Outcome origin) {
-        if (list instanceof Tracked batch) {
+        Tracked batch = registration(list);
+        if (batch != null) {
             Outcome previous = batch.origin();
             batch.setOrigin(previous == null ? origin : previous.merge(origin));
         } else {
@@ -309,6 +318,12 @@ final class FailureTracker {
     <E> List<E> forward(List<?> source, List<E> result) {
         if (result == null) return null;
         Outcome outcome = originOf(source);
+        // Forwarding existing evidence to another name for the same range
+        // must not reset its edit window. Keep newly discovered rejections.
+        Tracked batch = registration(result);
+        if (batch != null && batch == registration(source) && outcome.equals(batch.origin())) {
+            return result;
+        }
         boolean inMemory = materialized(result);
         boolean unknownSource = outcome.unknown();
         if (outcome.count() != null) {
@@ -425,7 +440,8 @@ final class FailureTracker {
     void independent(List<?> result, int count) {
         if (result == null) return;
         Outcome origin = count < 0 ? Outcome.UNKNOWN : Outcome.success(count);
-        if (result instanceof Tracked batch) batch.setOrigin(origin);
+        Tracked batch = registration(result);
+        if (batch != null) batch.setOrigin(origin);
         else sources.put(result, origin);
         rememberHits(result, count < 0 ? Outcome.UNKNOWN : Outcome.VERIFIED_HIT, MAX_PROOF_HITS);
     }
@@ -585,13 +601,13 @@ final class FailureTracker {
         int limit = view ? MAX_PROOF_HITS : KnowledgePreview.MAX_HITS;
         for (int i = 0; i < Math.min(size, limit); i++) {
             E hit = result.get(i);
-            if (hit != null) {
-                Outcome item = hitOrigin(hit);
-                if (item == null) unknown |= needsProof;
-                else {
-                    if (item.error() != null) return item;
-                    unknown |= item.unknown();
-                }
+            // A valid batch can certify a literal null. When rechecking members,
+            // null has no identity of its own and cannot supply positive evidence.
+            Outcome item = hit == null ? null : hitOrigin(hit);
+            if (item == null) unknown |= needsProof;
+            else {
+                if (item.error() != null) return item;
+                unknown |= item.unknown();
             }
             if (preview != null && i < KnowledgePreview.MAX_HITS) preview.add(hit);
         }

@@ -66,6 +66,7 @@ import org.apache.http.NameValuePair;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.function.Executable;
 import org.junitpioneer.jupiter.ClearEnvironmentVariable;
 import org.junitpioneer.jupiter.SetEnvironmentVariable;
 import org.mockito.Mockito;
@@ -2674,6 +2675,211 @@ class KnowledgeTelemetryTest {
         assertThat(opaque.sizes).isZero();
         assertCustomDurations(2, 5, 2);
         duration(CLIENT_DURATION, 1, "VikingBusinessError");
+    }
+
+    @Test
+    void viewNullAfterHistoryWrapRequiresEvidence() throws Exception {
+        checkViewNull(false, true);
+    }
+
+    @Test
+    @SetEnvironmentVariable(key = "ADK_CAPTURE_MESSAGE_CONTENT_IN_SPANS", value = "false")
+    void viewNullAfterHistoryWrapWithoutCapture() throws Exception {
+        checkViewNull(false, false);
+    }
+
+    @Test
+    void viewNullWithValidBatchEvidence() throws Exception {
+        checkViewNull(true, true);
+    }
+
+    @Test
+    @SetEnvironmentVariable(key = "ADK_CAPTURE_MESSAGE_CONTENT_IN_SPANS", value = "false")
+    void viewNullWithValidBatchEvidenceWithoutCapture() throws Exception {
+        checkViewNull(true, false);
+    }
+
+    private void checkViewNull(boolean certified, boolean capture) throws Exception {
+        var root = KnowledgeTelemetry.<KnowledgebaseEntry>mutableResults();
+        var cache =
+                KnowledgeTelemetry.independentHit(new KnowledgebaseEntry("cache-body", Map.of()));
+        root.add(new KnowledgebaseEntry("outside", Map.of()));
+        root.add(cache);
+        root.add(null);
+        var view = root.subList(1, 3);
+        var opaque = new OpaqueHits();
+        if (certified) KnowledgeTelemetry.independent(view, 2);
+        else KnowledgeTelemetry.forward(opaque, view);
+        var kb = custom((q, k) -> view);
+        int edits = 0;
+        for (int target : List.of(63, 64, 65)) {
+            while (edits < target) {
+                root.set(0, new KnowledgebaseEntry("outside-" + ++edits, Map.of()));
+            }
+            int start = spans.size();
+            assertThat(kb.search("private-sync")).isSameAs(view).containsExactly(cache, null);
+            assertThat(kb.searchAsync("private-async").blockingGet())
+                    .isSameAs(view)
+                    .containsExactly(cache, null);
+            assertThat(spans).hasSize(start + 2);
+            int successes = certified ? Math.min(start + 2, 4) : 0;
+            assertAll(
+                    "after " + target + " edits",
+                    () ->
+                            assertThat(spans.subList(start, start + 2))
+                                    .allSatisfy(
+                                            span -> {
+                                                if (certified && target <= 64) {
+                                                    assertKnown(span, 2);
+                                                    var attrs = span.getAttributes().toString();
+                                                    assertThat(attrs.contains("cache-body"))
+                                                            .isEqualTo(capture);
+                                                    assertThat(attrs.contains("private-"))
+                                                            .isEqualTo(capture);
+                                                } else assertUnknown(span);
+                                            }),
+                    () -> assertCustomDurations(start + 2 - successes, 0, successes));
+        }
+        assertThat(opaque.reads).isZero();
+        assertThat(opaque.sizes).isZero();
+        kb.searchKnowledgebase("tool").test().assertError(NullPointerException.class);
+        assertRejected(spans.get(6), "NullPointerException");
+        assertCustomDurations(certified ? 2 : 6, 1, certified ? 4 : 0, "NullPointerException");
+    }
+
+    @Test
+    void viewNullCannotHideALaterRejectionOrTaintVerifiedCache() throws Exception {
+        var root = KnowledgeTelemetry.<KnowledgebaseEntry>mutableResults();
+        var cache = KnowledgeTelemetry.independentHit(new KnowledgebaseEntry("cache", Map.of()));
+        var rejected = rejectedHit();
+        root.add(cache);
+        root.add(null);
+        root.add(rejected);
+        var view = root.subList(1, 3);
+        KnowledgeTelemetry.forward(new OpaqueHits(), view);
+        for (int i = 0; i < 65; i++) root.set(0, cache);
+        var kb = custom((q, k) -> view);
+        assertThat(kb.search("failed")).containsExactly(null, rejected);
+        assertRejected(spans.get(2));
+        view.set(0, cache);
+        view.set(1, cache);
+        assertThat(kb.search("success")).containsExactly(cache, cache);
+        assertKnown(spans.get(3), 2);
+        assertCustomDurations(0, 1, 1);
+    }
+
+    @Test
+    void fullAliasSharesEmptySourceInBothRegistrationOrders() throws Exception {
+        checkFullAliases(true);
+    }
+
+    @Test
+    @SetEnvironmentVariable(key = "ADK_CAPTURE_MESSAGE_CONTENT_IN_SPANS", value = "false")
+    void fullAliasSharesEmptySourceWithoutCapture() throws Exception {
+        checkFullAliases(false);
+    }
+
+    private void checkFullAliases(boolean capture) throws Exception {
+        record Source(String name, List<KnowledgebaseEntry> entries) {}
+        var opaque = new OpaqueHits();
+        var failed = viking(() -> new RawResponse(null, 10005, null, null, 503)).search("failed");
+        var zero = viking(() -> ok("{}")).search("zero");
+        var cache = KnowledgeTelemetry.independent(KnowledgeTelemetry.mutableResults(), 0);
+        var sources =
+                List.of(
+                        new Source("503", failed),
+                        new Source("unknown", opaque),
+                        new Source("zero", zero),
+                        new Source("cache", cache));
+        var checks = new java.util.ArrayList<Executable>();
+        for (var source : sources) {
+            for (boolean nested : List.of(false, true)) {
+                for (boolean early : List.of(false, true)) {
+                    var root = KnowledgeTelemetry.<KnowledgebaseEntry>mutableResults();
+                    if (nested) root.add(new KnowledgebaseEntry("outside", Map.of()));
+                    var parent = nested ? root.subList(1, 1) : root;
+                    if (!early) KnowledgeTelemetry.forward(source.entries(), parent);
+                    var first = parent.subList(0, 0);
+                    var alias = nested ? first.subList(0, 0) : first;
+                    if (early) KnowledgeTelemetry.forward(source.entries(), parent);
+                    String query =
+                            source.name()
+                                    + (nested ? "-nested" : "-root")
+                                    + (early ? "-early" : "-late");
+                    int start = spans.size();
+                    var kb = custom((q, k) -> alias);
+                    assertThat(custom((q, k) -> parent).search(query)).isSameAs(parent).isEmpty();
+                    var direct = kb.search(query);
+                    assertThat(direct).isSameAs(alias).isEmpty();
+                    var copy =
+                            kb.searchKnowledgebase(query).blockingGet().getKnowledgebaseEntries();
+                    assertThat(copy).isEmpty();
+                    for (var retained : List.of(direct, copy)) {
+                        var outer =
+                                custom((q, k) -> KnowledgeTelemetry.forward(retained, List.of()));
+                        assertThat(outer.search(query)).isEmpty();
+                    }
+                    assertThat(spans).hasSize(start + 5);
+                    checks.add(
+                            () ->
+                                    assertThat(spans.subList(start, start + 5))
+                                            .as(query)
+                                            .allSatisfy(
+                                                    span ->
+                                                            assertEmptySource(
+                                                                    span,
+                                                                    source.name(),
+                                                                    query,
+                                                                    capture)));
+                }
+            }
+        }
+        assertThat(opaque.reads).isZero();
+        assertThat(opaque.sizes).isZero();
+        // Four combinations per source, each producing five custom retrievals.
+        checks.add(() -> assertCustomDurations(20, 20, 40, "503"));
+        assertAll(checks);
+    }
+
+    private static void assertEmptySource(
+            SpanData span, String source, String query, boolean capture) {
+        switch (source) {
+            case "503" -> assertRejected(span, "503");
+            case "unknown" -> assertUnknown(span);
+            default -> {
+                assertKnown(span, 0);
+                var attrs = span.getAttributes();
+                assertThat(attrs.get(AttributeKey.stringKey("gen_ai.retrieval.query.text")))
+                        .isEqualTo(capture ? query : null);
+                assertThat(attrs.get(AttributeKey.stringKey("gen_ai.retrieval.documents")))
+                        .isEqualTo(capture ? "[]" : null);
+            }
+        }
+    }
+
+    @Test
+    void fullAliasRegistrationLeavesFinishedSpansAndToolSnapshotsAlone() throws Exception {
+        var failed = viking(() -> new RawResponse(null, 10005, null, null, 503)).search("failed");
+        var parent = KnowledgeTelemetry.<KnowledgebaseEntry>mutableResults();
+        var alias = parent.subList(0, 0);
+        var kb = custom((q, k) -> alias);
+        var snapshot = kb.searchKnowledgebase("before").blockingGet().getKnowledgebaseEntries();
+        assertKnown(spans.get(2), 0);
+        KnowledgeTelemetry.forward(failed, parent);
+        assertThat(kb.search("during")).isSameAs(alias).isEmpty();
+        assertRejected(spans.get(3), "503");
+        var hit = KnowledgeTelemetry.independentHit(new KnowledgebaseEntry("cached", Map.of()));
+        alias.add(hit);
+        assertThat(kb.search("added")).containsExactly(hit);
+        assertKnown(spans.get(4), 1);
+        alias.clear();
+        assertThat(kb.search("removed")).isEmpty();
+        assertKnown(spans.get(5), 0);
+        assertThat(custom((q, k) -> snapshot).search("snapshot")).isSameAs(snapshot).isEmpty();
+        assertKnown(spans.get(6), 0);
+        assertKnown(spans.get(2), 0);
+        assertRejected(spans.get(3), "503");
+        assertCustomDurations(0, 1, 4, "503");
     }
 
     @Test

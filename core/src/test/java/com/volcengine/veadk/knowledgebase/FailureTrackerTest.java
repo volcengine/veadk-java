@@ -227,6 +227,115 @@ class FailureTrackerTest {
     }
 
     @Test
+    void fullAliasLateRegistrationUsesTheParentEditWindow() {
+        var root = new FailureTracker.MutableResults<KnowledgebaseEntry>();
+        var cache = new KnowledgebaseEntry("cache", Map.of());
+        tracker.independent(List.of(cache), 1);
+        root.add(cache);
+        root.add(cache);
+        root.add(null);
+        var parent = root.subList(1, 3);
+        var early = parent.subList(0, 2).subList(0, 2);
+        tracker.transport(parent, "503");
+        for (int i = 0; i < 64; i++) root.set(0, cache);
+        var late = early.subList(0, 2);
+        var aliases = List.of(parent, early, late);
+        for (var result : aliases) assertEquals("503", tracker.failure(result));
+        root.set(0, cache);
+        for (var result : aliases) {
+            assertEquals(FailureTracker.Outcome.UNKNOWN, tracker.inspect(result, null));
+        }
+        tracker.independent(parent, 2);
+        for (var result : aliases) {
+            assertEquals(FailureTracker.Outcome.success(2), tracker.inspect(result, null));
+        }
+        root.set(2, rejectedEntry());
+        for (var result : aliases) assertEquals("VikingBusinessError", tracker.failure(result));
+    }
+
+    @Test
+    void fullAliasForwardingToTheSameRangeDoesNotRecertifyIt() {
+        var root = new FailureTracker.MutableResults<KnowledgebaseEntry>();
+        root.add(new KnowledgebaseEntry("outside", Map.of()));
+        root.add(null);
+        var parent = root.subList(1, 2);
+        tracker.independent(parent, 1);
+        for (int i = 0; i < 64; i++) root.set(0, root.get(0));
+        var alias = parent.subList(0, 1);
+        tracker.forward(parent, alias);
+        assertEquals(FailureTracker.Outcome.success(1), tracker.inspect(alias, null));
+        root.set(0, root.get(0));
+        assertEquals(FailureTracker.Outcome.UNKNOWN, tracker.inspect(parent, null));
+        assertEquals(FailureTracker.Outcome.UNKNOWN, tracker.inspect(alias, null));
+    }
+
+    @Test
+    void fullAliasObservesMergedEvidenceWithoutAffectingOtherEmptyRanges() {
+        var root = new FailureTracker.MutableResults<KnowledgebaseEntry>();
+        root.add(new KnowledgebaseEntry("outside", Map.of()));
+        var parent = root.subList(0, 0);
+        var alias = parent.subList(0, 0);
+        var independent = root.subList(0, 0);
+        tracker.independent(independent, 0);
+        tracker.independent(parent, -1);
+        var next = alias.subList(0, 0);
+        assertEquals(FailureTracker.Outcome.UNKNOWN, tracker.inspect(alias, null));
+        tracker.transport(parent, "503");
+        for (var result : List.of(parent, alias, next))
+            assertEquals("503", tracker.failure(result));
+        assertEquals(FailureTracker.Outcome.success(0), tracker.inspect(independent, null));
+        assertEquals(FailureTracker.Outcome.success(0), tracker.inspect(List.of(), null));
+    }
+
+    @Test
+    void viewNullAndUnregisteredMembersCannotProvideIndividualProof() {
+        var cache = new KnowledgebaseEntry("cache", Map.of());
+        tracker.independent(List.of(cache), 1);
+        var unknown = new KnowledgebaseEntry("unverified", Map.of());
+        var rejected = rejectedEntry();
+        record Member(KnowledgebaseEntry hit, FailureTracker.Outcome expected) {}
+        for (var member :
+                List.of(
+                        new Member(null, FailureTracker.Outcome.UNKNOWN),
+                        new Member(unknown, FailureTracker.Outcome.UNKNOWN),
+                        new Member(
+                                rejected, FailureTracker.Outcome.rejected("VikingBusinessError")),
+                        new Member(cache, FailureTracker.Outcome.success(2)))) {
+            var root = new FailureTracker.MutableResults<KnowledgebaseEntry>();
+            root.add(cache);
+            root.add(cache);
+            root.add(member.hit());
+            var view = root.subList(1, 3);
+            tracker.independent(view, -1);
+            for (int i = 1; i <= 65; i++) {
+                root.set(0, cache);
+                if (i < 63) continue;
+                var expected =
+                        i == 65 || member.hit() == rejected
+                                ? member.expected()
+                                : FailureTracker.Outcome.UNKNOWN;
+                assertEquals(expected, tracker.inspect(view, null));
+            }
+        }
+    }
+
+    @Test
+    void viewNullRequiresProofOnEditedRootAndView() {
+        var root = new FailureTracker.MutableResults<KnowledgebaseEntry>();
+        var cache = new KnowledgebaseEntry("cache", Map.of());
+        root.add(cache);
+        root.add(cache);
+        tracker.independent(root, 2);
+        var full = root.subList(0, 2);
+        full.set(0, null);
+        assertEquals(FailureTracker.Outcome.UNKNOWN, tracker.inspect(root, null));
+        assertEquals(FailureTracker.Outcome.UNKNOWN, tracker.inspect(full, null));
+        full.set(0, cache);
+        assertEquals(FailureTracker.Outcome.success(2), tracker.inspect(root, null));
+        assertEquals(FailureTracker.Outcome.success(2), tracker.inspect(full, null));
+    }
+
+    @Test
     void emptyViewFullAliasOfRootAndViewExpiresOnlyAfterActualEdits() {
         var root = new FailureTracker.MutableResults<KnowledgebaseEntry>();
         tracker.transport(root, "503");
