@@ -411,10 +411,15 @@ the whole result fails without a second read.
 The tool's immutable list fixes membership and order. It shares the original
 `KnowledgebaseEntry` objects with the backend result. Later evidence about a
 shared hit leaves the saved batch record, finished spans and exported metrics
-unchanged. Both `search` and `searchKnowledgebase` check the latest provenance
-of up to 64 in-memory hits when a **new retrieval** returns that list. Guava
-can reuse the same list on a second tool call. Its original batch record still
-belongs to the first call.
+unchanged. When a **new retrieval** returns the same list, `search`,
+`searchAsync` and `searchKnowledgebase` check the latest provenance of up to
+64 in-memory hits.
+
+Guava's `ImmutableList.copyOf` can return the backend cache itself. Calling
+`independent` again on that cache preserves the first tool call's record and
+the limit on rechecking shared hits. If `forward` receives the same snapshot
+as both arguments, it adds no evidence. Forwarding a different source can
+still make a subsequent retrieval unknown or confirm a rejection.
 
 The preview still contains at most 20 hits. A change to hit 21 can therefore
 suppress the query, preview and count even though that hit never appears in

@@ -252,6 +252,39 @@ class FailureTrackerTest {
     }
 
     @Test
+    void sharedGuavaSelfForwardDoesNotMarkOtherMembers() throws ReflectiveOperationException {
+        var unknown = new KnowledgebaseEntry("unknown", Map.of());
+        var other = new KnowledgebaseEntry("other", Map.of());
+        var copy = tracker.toolCopy(List.of(unknown, other));
+        var original = ToolSnapshotFixture.savedSuccess(tracker, copy);
+        tracker.forward(Collections.unmodifiableList(List.of(unknown)), List.of(unknown));
+
+        assertSame(copy, tracker.forward(copy, ImmutableList.copyOf(copy)));
+        assertEquals(FailureTracker.Outcome.UNKNOWN, tracker.inspect(copy, null));
+        assertNull(other.retrievalOrigin);
+        assertSame(original, ToolSnapshotFixture.savedSuccess(tracker, copy));
+    }
+
+    @Test
+    void sharedGuavaBatchEvidenceIsSeparateFromTheFirstRegistration()
+            throws ReflectiveOperationException {
+        var hit = new KnowledgebaseEntry("hit", Map.of());
+        var cache = ImmutableList.of(hit);
+        tracker.independent(cache, 1);
+        var copy = tracker.toolCopy(cache);
+        assertSame(cache, copy);
+        var original = ToolSnapshotFixture.savedSuccess(tracker, copy);
+
+        // The hit itself stays verified. Only the batch has new evidence.
+        tracker.independent(cache, -1);
+        assertEquals(FailureTracker.Outcome.UNKNOWN, tracker.inspect(copy, null));
+        tracker.transport(cache, "503");
+        assertEquals("503", tracker.failure(tracker.toolCopy(copy)));
+        assertSame(FailureTracker.Outcome.VERIFIED_HIT, hit.retrievalOrigin);
+        assertSame(original, ToolSnapshotFixture.savedSuccess(tracker, copy));
+    }
+
+    @Test
     void fullAliasLateRegistrationUsesTheParentEditWindow() {
         var root = new FailureTracker.MutableResults<KnowledgebaseEntry>();
         var cache = new KnowledgebaseEntry("cache", Map.of());

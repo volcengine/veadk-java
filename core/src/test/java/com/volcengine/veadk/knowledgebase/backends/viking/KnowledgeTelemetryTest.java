@@ -3212,6 +3212,211 @@ class KnowledgeTelemetryTest {
         } else assertThat(docs).isNull();
     }
 
+    private enum Replay {
+        SYNC,
+        ASYNC,
+        TOOL
+    }
+
+    private enum LateEvidence {
+        UNKNOWN_TAIL,
+        REJECTED_TAIL,
+        REJECTED_PREFIX,
+        FORWARDED_REJECTION
+    }
+
+    @Test
+    void sharedGuavaRegistrationBeforeTailChanges() {
+        checkGuavaRegistration(true);
+    }
+
+    @Test
+    @SetEnvironmentVariable(key = "ADK_CAPTURE_MESSAGE_CONTENT_IN_SPANS", value = "false")
+    void sharedGuavaRegistrationBeforeTailChangesWithoutCapture() {
+        checkGuavaRegistration(false);
+    }
+
+    private void checkGuavaRegistration(boolean capture) {
+        var checks = new java.util.ArrayList<Executable>();
+        for (var path : Replay.values()) {
+            for (var evidence : LateEvidence.values()) {
+                for (boolean register : List.of(false, true)) {
+                    checks.add(
+                            () ->
+                                    assertAll(
+                                            path + " " + evidence + " register=" + register,
+                                            () ->
+                                                    checkGuavaRegistration(
+                                                            capture, path, evidence, register)));
+                }
+            }
+        }
+        assertAll(checks);
+    }
+
+    private void checkGuavaRegistration(
+            boolean capture, Replay path, LateEvidence evidence, boolean register)
+            throws Exception {
+        var first = new SharedGuava(65, capture);
+        var cache = first.cache;
+        // At this point all hits are still independent. Change them only afterwards.
+        if (register) assertThat(KnowledgeTelemetry.independent(cache, 65)).isSameAs(cache);
+        var tail = cache.get(64);
+        var opaque = new OpaqueHits(tail);
+        switch (evidence) {
+            case UNKNOWN_TAIL -> KnowledgeTelemetry.forward(opaque, List.of(tail));
+            case REJECTED_PREFIX -> KnowledgeTelemetry.forwardHit(rejectedHit(), cache.get(63));
+            case REJECTED_TAIL, FORWARDED_REJECTION -> {
+                KnowledgeTelemetry.forwardHit(rejectedHit(), tail);
+                if (evidence == LateEvidence.FORWARDED_REJECTION)
+                    assertThat(KnowledgeTelemetry.forward(List.of(tail), cache)).isSameAs(cache);
+            }
+        }
+        var expected =
+                switch (evidence) {
+                    case UNKNOWN_TAIL, REJECTED_TAIL -> HitEvidence.UNKNOWN;
+                    case REJECTED_PREFIX, FORWARDED_REJECTION -> HitEvidence.REJECTED;
+                };
+        assertAll(
+                first::assertHistory,
+                () -> first.replay(cache, path, expected),
+                first::assertHistory);
+        assertThat(opaque.reads).isZero();
+        assertThat(opaque.sizes).isZero();
+    }
+
+    @Test
+    void sharedGuavaForwardPreservesFirstToolRegistration() {
+        checkGuavaForward(true);
+    }
+
+    @Test
+    @SetEnvironmentVariable(key = "ADK_CAPTURE_MESSAGE_CONTENT_IN_SPANS", value = "false")
+    void sharedGuavaForwardPreservesFirstToolRegistrationWithoutCapture() {
+        checkGuavaForward(false);
+    }
+
+    private void checkGuavaForward(boolean capture) {
+        var checks = new java.util.ArrayList<Executable>();
+        for (var evidence : HitEvidence.values()) {
+            for (boolean same : List.of(true, false)) {
+                checks.add(
+                        () ->
+                                assertAll(
+                                        evidence + " same=" + same,
+                                        () -> checkGuavaForward(capture, evidence, same)));
+            }
+        }
+        assertAll(checks);
+    }
+
+    private void checkGuavaForward(boolean capture, HitEvidence evidence, boolean same)
+            throws Exception {
+        var first = new SharedGuava(1, capture);
+        var copy = first.cache;
+        var hit = copy.get(0);
+        var opaque = new OpaqueHits(hit);
+        if (evidence == HitEvidence.INDEPENDENT) KnowledgeTelemetry.independentHit(hit);
+        if (evidence != HitEvidence.UNCHANGED) KnowledgeTelemetry.forward(opaque, List.of(hit));
+        if (evidence == HitEvidence.REJECTED) KnowledgeTelemetry.forwardHit(rejectedHit(), hit);
+        first.assertHistory();
+
+        var target = same ? ImmutableList.copyOf(copy) : ImmutableList.of(hit);
+        if (same) assertThat(target).isSameAs(copy);
+        else assertThat(target).isNotSameAs(copy);
+        assertThat(KnowledgeTelemetry.forward(copy, target)).isSameAs(target);
+        // Check both moments even if forwarding has already overwritten the record.
+        assertAll(
+                first::assertHistory,
+                () -> first.replay(target, Replay.TOOL, evidence),
+                first::assertHistory);
+        assertThat(opaque.reads).isZero();
+        assertThat(opaque.sizes).isZero();
+    }
+
+    private final class SharedGuava {
+        final ImmutableList<KnowledgebaseEntry> cache;
+        final boolean capture;
+        final Object saved;
+        final String serialized;
+        final SpanData original;
+        final HistogramPointData sample;
+        final long elapsed;
+        final Map<String, String> metadata = Map.of("user", "untouched");
+
+        SharedGuava(int size, boolean capture) throws Exception {
+            install(Sampler.alwaysOn(), true);
+            spans.clear();
+            this.capture = capture;
+            cache =
+                    java.util.stream.IntStream.rangeClosed(1, size)
+                            .mapToObj(i -> new KnowledgebaseEntry("doc-" + i, metadata))
+                            .collect(ImmutableList.toImmutableList());
+            // The short case starts without any individual hit credential.
+            if (size > 1) KnowledgeTelemetry.independent(cache, size);
+            var snapshot =
+                    custom((q, k) -> cache)
+                            .searchKnowledgebase("original")
+                            .blockingGet()
+                            .getKnowledgebaseEntries();
+            assertThat(snapshot).isSameAs(cache);
+            saved = ToolSnapshotFixture.savedSuccess(snapshot);
+            serialized = JSONUtil.toJson(snapshot);
+            original = spans.get(0);
+            elapsed = original.getEndEpochNanos() - original.getStartEpochNanos();
+            assertCustomDurations(0, 0, 1);
+            sample = metric(RETRIEVAL_DURATION).getHistogramData().getPoints().iterator().next();
+            assertHistory();
+        }
+
+        void assertHistory() throws Exception {
+            assertThat(spans.get(0)).isSameAs(original);
+            assertSnapshotSuccess(original, "original", cache.size(), capture);
+            assertThat(sample.getCount()).isOne();
+            assertThat(Math.round(sample.getSum() * 1e9)).isEqualTo(elapsed);
+            assertThat(JSONUtil.toJson(cache)).isEqualTo(serialized);
+            assertThat(ToolSnapshotFixture.savedSuccess(cache)).isSameAs(saved);
+        }
+
+        void replay(ImmutableList<KnowledgebaseEntry> target, Replay path, HitEvidence expected)
+                throws Exception {
+            var backend = custom((q, k) -> target);
+            int next = spans.size();
+            var actual =
+                    switch (path) {
+                        case SYNC -> backend.search("reuse");
+                        case ASYNC -> backend.searchAsync("reuse").blockingGet();
+                        case TOOL ->
+                                backend.searchKnowledgebase("reuse")
+                                        .blockingGet()
+                                        .getKnowledgebaseEntries();
+                    };
+            assertThat(actual).isSameAs(target);
+            for (int i = 0; i < cache.size(); i++) {
+                assertThat(actual.get(i)).isSameAs(cache.get(i));
+                assertThat(actual.get(i).getMetadata()).isSameAs(metadata);
+            }
+            assertThat(spans).hasSize(next + 1);
+            var span = spans.get(next);
+            assertThat(span.getSpanId()).isNotEqualTo(original.getSpanId());
+            assertToolDurations(sample, elapsed, span);
+            switch (expected) {
+                case UNKNOWN -> {
+                    assertUnknown(span);
+                    assertCustomDurations(1, 0, 1);
+                }
+                case REJECTED -> {
+                    assertRejected(span);
+                    assertCustomDurations(0, 1, 1);
+                }
+                case UNCHANGED, INDEPENDENT -> {
+                    assertSnapshotSuccess(span, "reuse", cache.size(), capture);
+                    assertCustomDurations(0, 0, 2);
+                }
+            }
+        }
+    }
+
     @Test
     void emptyViewHistoryPreserves503() throws Exception {
         checkEmptyView(true, false);

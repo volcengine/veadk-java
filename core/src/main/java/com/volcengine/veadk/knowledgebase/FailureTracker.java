@@ -39,12 +39,24 @@ final class FailureTracker {
 
     // Provenance belongs to the exact returned list, never to the last Viking call.
     // In particular, a rejected batch does not taint the cache entries mixed into it.
-    private record Registration(Outcome origin, boolean snapshot) {
+    // Once a tool saves this list, origin belongs to its first call. Keep
+    // later batch evidence for replays separately from that immutable record.
+    private record Registration(Outcome origin, Outcome replay) {
+        boolean snapshot() {
+            return replay != null;
+        }
+
         Registration merge(Registration other) {
-            // A tool copy can share an existing identity. It adds no new
-            // source and must preserve the original outcome object.
-            if (other.snapshot) return snapshot ? this : new Registration(origin, true);
-            return new Registration(origin.merge(other.origin), snapshot);
+            if (other.snapshot()) return snapshot() ? this : new Registration(origin, origin);
+            if (!snapshot()) return new Registration(origin.merge(other.origin), null);
+            // A fresh count for the same immutable membership cannot rule
+            // out later changes to the provenance of its shared hits.
+            if (other.origin.count() != null) return this;
+            return new Registration(origin, replay.merge(other.origin));
+        }
+
+        Registration independent(Registration replacement) {
+            return snapshot() ? merge(replacement) : replacement;
         }
     }
 
@@ -306,7 +318,7 @@ final class FailureTracker {
             Outcome previous = batch.origin();
             batch.setOrigin(previous == null ? origin : previous.merge(origin));
         } else {
-            sources.merge(list, new Registration(origin, false), Registration::merge);
+            sources.merge(list, new Registration(origin, null), Registration::merge);
         }
     }
 
@@ -329,6 +341,9 @@ final class FailureTracker {
 
     <E> List<E> forward(List<?> source, List<E> result) {
         if (result == null) return null;
+        // Guava copyOf can be an alias. It contributes no new source, and
+        // inspecting it here could mark unrelated members of the snapshot.
+        if (source == result && isToolSnapshot(result) && !result.isEmpty()) return result;
         Outcome outcome = originOf(source);
         // Forwarding existing evidence to another name for the same range
         // must not reset its edit window. Keep newly discovered rejections.
@@ -454,7 +469,7 @@ final class FailureTracker {
         Outcome origin = count < 0 ? Outcome.UNKNOWN : Outcome.success(count);
         Tracked batch = registration(result);
         if (batch != null) batch.setOrigin(origin);
-        else sources.put(result, new Registration(origin, false));
+        else sources.merge(result, new Registration(origin, null), Registration::independent);
         rememberHits(result, count < 0 ? Outcome.UNKNOWN : Outcome.VERIFIED_HIT, MAX_PROOF_HITS);
     }
 
@@ -588,7 +603,7 @@ final class FailureTracker {
                     (ImmutableList<E>) (ImmutableList<?>) Lists.charactersOf("");
             copy = distinct;
         }
-        sources.merge(copy, new Registration(origin, true), Registration::merge);
+        sources.merge(copy, new Registration(origin, origin), Registration::merge);
         return copy;
     }
 
@@ -602,7 +617,8 @@ final class FailureTracker {
 
     <E> Outcome inspect(List<E> result, List<E> preview, boolean reusedSnapshot) {
         if (result == null) return Outcome.UNKNOWN;
-        Outcome origin = batchOrigin(result);
+        var saved = reusedSnapshot ? sources.get(result) : null;
+        Outcome origin = saved == null ? batchOrigin(result) : saved.replay();
         if (origin != null && origin.error() != null) return origin;
 
         if (result instanceof MarkedEmpty<E> empty) {
