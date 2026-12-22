@@ -439,6 +439,12 @@ user metadata and serialized entries. Use a fresh list for each composition.
   position 21, `KnowledgeTelemetry.forward(List.of(retainedHit), reordered)`
   passes that evidence without reading the next page. After filtering, omit
   discarded sources and carry only the retained hits' provenance.
+- When combining sources into one fresh output, call `forward` for each
+  retained source. A rejection determines the batch outcome in either order.
+  Unverified hits from an unknown source remain unknown if selected later.
+  This preserves the separate evidence of rejected hits and verified cache hits.
+  For lazy outputs or hits beyond the 64-hit limit, carry the provenance of
+  each selected hit during assembly as described below.
 - When filtering an unknown batch, keep its provenance on unverified hits.
   For a hit the adapter read from an opaque list or beyond the inspected
   prefix, use `KnowledgeTelemetry.forward(parent, List.of(retainedHit))`
@@ -453,10 +459,13 @@ user metadata and serialized entries. Use a fresh list for each composition.
   already available to the adapter. Lazy documents stay unread. For large
   in-memory results, use an immutable list or build the result with
   `KnowledgeTelemetry.mutableResults()` and call `independent` after filling it.
-  Editing that list invalidates both successful and failed batch outcomes,
-  even if the size stays the same. The remaining hits determine the new
-  outcome. An unverified tail stays unknown. An ordinary mutable list cannot
-  prove that its tail is unchanged.
+  Edits invalidate successful and failed batch outcomes, including for
+  affected `subList` views. A replacement through the root or an overlapping
+  view counts as an edit even when the size stays the same. A filter that
+  removes nothing preserves the evidence. When a view's evidence expires,
+  telemetry checks at most 64 remaining hits in memory and previews at most
+  20 on success. An unverified tail stays unknown. An ordinary mutable list
+  cannot prove that its tail is unchanged.
 
 Viking keeps metadata as
 `Map<String, String>` and fills missing `id` and `score` from `point_id` and

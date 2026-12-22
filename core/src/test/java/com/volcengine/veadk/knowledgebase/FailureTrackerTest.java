@@ -199,6 +199,138 @@ class FailureTrackerTest {
     }
 
     @Test
+    void mixedEvidenceKeepsUnverifiedMembersThroughTheProofLimit() {
+        for (boolean rejectedFirst : List.of(true, false)) {
+            var cache = new KnowledgebaseEntry("cache", Map.of());
+            tracker.independent(List.of(cache), 1);
+            var rejected = rejectedEntry();
+            var unknown = new KnowledgebaseEntry("unknown", Map.of());
+            var output = new FailureTracker.MutableResults<KnowledgebaseEntry>();
+            output.add(rejected);
+            output.addAll(Collections.nCopies(62, cache));
+            output.add(unknown);
+            var opaque = Collections.unmodifiableList(List.of(unknown));
+            var failed = List.of(rejected);
+            tracker.forward(rejectedFirst ? failed : opaque, output);
+            tracker.forward(rejectedFirst ? opaque : failed, output);
+            assertEquals("VikingBusinessError", tracker.failure(output));
+            assertEquals("VikingBusinessError", tracker.failure(List.of(rejected)));
+            assertEquals(FailureTracker.Outcome.success(1), tracker.inspect(List.of(cache), null));
+            assertEquals(FailureTracker.Outcome.UNKNOWN, tracker.inspect(List.of(unknown), null));
+        }
+    }
+
+    private KnowledgebaseEntry rejectedEntry() {
+        var raw = new Object();
+        tracker.mark(raw, "VikingBusinessError");
+        return tracker.convert(raw, new KnowledgebaseEntry("rejected", Map.of()));
+    }
+
+    @Test
+    void resultViewEmptyBatchDoesNotKeepItsSuccessAfterAdd() {
+        var root = new FailureTracker.MutableResults<KnowledgebaseEntry>();
+        var view = root.subList(0, 0);
+        tracker.independent(view, 0);
+        assertEquals(FailureTracker.Outcome.success(0), tracker.inspect(view, null));
+        view.add(rejectedEntry());
+        assertEquals("VikingBusinessError", tracker.failure(view));
+    }
+
+    @Test
+    void resultViewNoOpKeepsBatchEvidenceAndNestedRemovalExpiresIt() {
+        var cache = new KnowledgebaseEntry("cache", Map.of());
+        tracker.independent(List.of(cache), 1);
+        var root = new FailureTracker.MutableResults<KnowledgebaseEntry>();
+        root.addAll(List.of(cache, cache, cache));
+        var parent = root.subList(0, 3);
+        var child = parent.subList(1, 3);
+        tracker.transport(parent, "503");
+        tracker.transport(child, "503");
+        var nested = child.subList(0, 1);
+        assertFalse(nested.removeIf(hit -> false));
+        assertEquals("503", tracker.failure(parent));
+        assertEquals("503", tracker.failure(child));
+        assertTrue(nested.removeIf(hit -> true));
+        assertEquals(FailureTracker.Outcome.success(2), tracker.inspect(parent, null));
+        assertEquals(FailureTracker.Outcome.success(1), tracker.inspect(child, null));
+    }
+
+    @Test
+    void resultViewRechecksOverlappingReplacementsWithinTheProofLimit() {
+        var root = new FailureTracker.MutableResults<KnowledgebaseEntry>();
+        root.addAll(
+                IntStream.range(0, 66)
+                        .mapToObj(i -> new KnowledgebaseEntry("hit-" + i, Map.of()))
+                        .toList());
+        var view = root.subList(1, 65);
+        tracker.independent(view, 64);
+        var preview = new ArrayList<KnowledgebaseEntry>();
+        assertEquals(FailureTracker.Outcome.success(64), tracker.inspect(view, preview));
+        var other = root.subList(64, 66);
+        var original = other.set(0, rejectedEntry());
+        assertEquals("VikingBusinessError", tracker.failure(view));
+        root.set(64, new KnowledgebaseEntry("unknown", Map.of()));
+        assertEquals(FailureTracker.Outcome.UNKNOWN, tracker.inspect(view, null));
+        other.set(0, original);
+        assertEquals(FailureTracker.Outcome.success(64), tracker.inspect(view, null));
+        assertEquals(view.subList(0, 20), preview);
+    }
+
+    @Test
+    void resultViewDisjointSetsPreserveEvidenceUntilAnOverlappingIteratorEdit() {
+        var cache = new KnowledgebaseEntry("cache", Map.of());
+        tracker.independent(List.of(cache), 1);
+        var root = new FailureTracker.MutableResults<KnowledgebaseEntry>();
+        root.addAll(Collections.nCopies(5, cache));
+        var parent = root.subList(1, 5);
+        var child = parent.subList(1, 3);
+        tracker.transport(child, "503");
+        // The half-open range of the child is [2, 4) in the root.
+        parent.set(0, rejectedEntry());
+        root.set(4, rejectedEntry());
+        assertEquals("503", tracker.failure(child));
+        var cursor = parent.listIterator(1);
+        cursor.next();
+        cursor.set(new KnowledgebaseEntry("unverified", Map.of()));
+        assertEquals(FailureTracker.Outcome.UNKNOWN, tracker.inspect(child, null));
+        assertEquals("VikingBusinessError", tracker.failure(parent));
+    }
+
+    @Test
+    void resultViewDoesNotReuseEvidenceAfterHistoryWraps() {
+        var root = new FailureTracker.MutableResults<KnowledgebaseEntry>();
+        root.addAll(
+                List.of(
+                        new KnowledgebaseEntry("outside", Map.of()),
+                        new KnowledgebaseEntry("ok", Map.of())));
+        var child = root.subList(1, 2);
+        tracker.independent(child, 1);
+        var original = root.set(1, new KnowledgebaseEntry("unknown", Map.of()));
+        for (int i = 0; i < 64; i++) root.set(0, root.get(0));
+        assertEquals(FailureTracker.Outcome.UNKNOWN, tracker.inspect(child, null));
+        root.set(1, original);
+        tracker.independent(child, 1);
+        assertEquals(FailureTracker.Outcome.success(1), tracker.inspect(child, null));
+    }
+
+    @Test
+    void resultViewUnverifiedTailBeyondBudgetNeedsFreshEvidence() {
+        var root = new FailureTracker.MutableResults<KnowledgebaseEntry>();
+        root.addAll(
+                IntStream.range(0, 66)
+                        .mapToObj(i -> new KnowledgebaseEntry("hit-" + i, Map.of()))
+                        .toList());
+        var view = root.subList(1, 66);
+        tracker.independent(view, 65);
+        assertEquals(FailureTracker.Outcome.success(65), tracker.inspect(view, null));
+        var rejected = rejectedEntry();
+        root.set(65, rejected);
+        assertEquals(FailureTracker.Outcome.UNKNOWN, tracker.inspect(view, null));
+        tracker.forward(List.of(rejected), view);
+        assertEquals("VikingBusinessError", tracker.failure(view));
+    }
+
+    @Test
     void viewPredicateRemovalCompactsPrefix() {
         checkViewRemoval(false);
     }

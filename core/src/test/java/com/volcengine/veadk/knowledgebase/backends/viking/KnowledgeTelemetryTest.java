@@ -2585,6 +2585,225 @@ class KnowledgeTelemetryTest {
     }
 
     @Test
+    void mixedEvidenceRejectionFirst() throws Exception {
+        checkMixedEvidence(true, true);
+    }
+
+    @Test
+    void mixedEvidenceUnknownFirst() throws Exception {
+        checkMixedEvidence(false, true);
+    }
+
+    @Test
+    @SetEnvironmentVariable(key = "ADK_CAPTURE_MESSAGE_CONTENT_IN_SPANS", value = "false")
+    void mixedEvidenceRejectionFirstWithoutCapture() throws Exception {
+        checkMixedEvidence(true, false);
+    }
+
+    @Test
+    @SetEnvironmentVariable(key = "ADK_CAPTURE_MESSAGE_CONTENT_IN_SPANS", value = "false")
+    void mixedEvidenceUnknownFirstWithoutCapture() throws Exception {
+        checkMixedEvidence(false, false);
+    }
+
+    private static List<KnowledgebaseEntry> rebuildOnly(KnowledgebaseEntry retained) {
+        var rebuilt =
+                KnowledgeTelemetry.forwardHit(
+                        retained,
+                        new KnowledgebaseEntry(retained.getContent(), retained.getMetadata()));
+        return KnowledgeTelemetry.forward(List.of(retained), List.of(rebuilt));
+    }
+
+    private void checkMixedEvidence(boolean rejectionFirst, boolean capture) throws Exception {
+        var rejected = rejectedHit();
+        var unknown = new KnowledgebaseEntry(rejected.getContent(), Map.of("id", "unverified"));
+        var cache =
+                KnowledgeTelemetry.independentHit(
+                        new KnowledgebaseEntry("independent-cache", Map.of()));
+        var opaque = new OpaqueHits(unknown);
+        var output = List.of(rejected, unknown, cache);
+        var failed = List.of(rejected);
+        assertThat(KnowledgeTelemetry.forward(rejectionFirst ? failed : opaque, output))
+                .isSameAs(output);
+        assertThat(KnowledgeTelemetry.forward(rejectionFirst ? opaque : failed, output))
+                .isSameAs(output);
+        var mixed = custom((q, k) -> output);
+        for (int selected : List.of(1, 0, 2)) {
+            int start = spans.size();
+            var first =
+                    custom(
+                            (q, k) -> {
+                                var batch = mixed.search("mixed-query");
+                                assertThat(batch)
+                                        .isSameAs(output)
+                                        .containsExactly(rejected, unknown, cache);
+                                return rebuildOnly(batch.get(selected));
+                            });
+            var second = custom((q, k) -> rebuildOnly(first.search("filter-query").get(0)));
+            var result = second.search("outer-query");
+            assertThat(result).hasSize(1);
+            assertThat(result.get(0).getContent()).isEqualTo(output.get(selected).getContent());
+            assertThat(result.get(0).getMetadata()).isSameAs(output.get(selected).getMetadata());
+            assertThat(spans).hasSize(start + 3);
+            assertRejected(spans.get(start));
+            for (int i = start + 1; i <= start + 2; i++) {
+                var span = spans.get(i);
+                assertThat(spans.get(i - 1).getParentSpanId()).isEqualTo(span.getSpanId());
+                if (selected == 1) assertUnknown(span);
+                else if (selected == 0) assertRejected(span);
+                else {
+                    assertKnown(span, 1);
+                    var attrs = span.getAttributes().toString();
+                    assertThat(attrs.contains("independent-cache")).isEqualTo(capture);
+                    assertThat(attrs.contains(i == start + 1 ? "filter-query" : "outer-query"))
+                            .isEqualTo(capture);
+                    assertThat(attrs).doesNotContain("found", "unverified");
+                }
+            }
+        }
+        assertThat(opaque.reads).isZero();
+        assertThat(opaque.sizes).isZero();
+        assertCustomDurations(2, 5, 2);
+        duration(CLIENT_DURATION, 1, "VikingBusinessError");
+    }
+
+    @Test
+    void resultViewEmptyCertificationExpiresOnInsertion() throws Exception {
+        var rejected = rejectedHit();
+        var root = KnowledgeTelemetry.<KnowledgebaseEntry>mutableResults();
+        var view = root.subList(0, 0);
+        KnowledgeTelemetry.independent(view, 0);
+        var kb = custom((q, k) -> view);
+        assertThat(kb.search("empty")).isSameAs(view).isEmpty();
+        assertKnown(spans.get(2), 0);
+        view.add(rejected);
+        assertThat(kb.search("insertion")).isSameAs(view).containsExactly(rejected);
+        assertThat(spans.get(3).getAttributes().toString())
+                .doesNotContain("insertion", "veadk.retrieval.result_count");
+        assertRejected(spans.get(3));
+        assertCustomDurations(0, 1, 1);
+    }
+
+    @Test
+    void resultViewRetainsUnknownAfterRemovingRejectedMember() throws Exception {
+        var rejected = rejectedHit();
+        var unknown = new KnowledgebaseEntry("unverified", Map.of());
+        var cache =
+                KnowledgeTelemetry.independentHit(new KnowledgebaseEntry("known-cache", Map.of()));
+        var root = KnowledgeTelemetry.<KnowledgebaseEntry>mutableResults();
+        root.addAll(List.of(rejected, unknown, cache));
+        var view = root.subList(0, 3);
+        var opaque = new OpaqueHits(unknown);
+        KnowledgeTelemetry.forward(List.of(rejected), view);
+        KnowledgeTelemetry.forward(opaque, view);
+        var kb = custom((q, k) -> view);
+        assertThat(kb.search("before")).containsExactly(rejected, unknown, cache);
+        assertRejected(spans.get(2));
+        view.subList(0, 2).removeIf(hit -> hit == rejected);
+        assertThat(kb.search("mixed")).isSameAs(view).containsExactly(unknown, cache);
+        assertUnknown(spans.get(3));
+        assertThat(custom((q, k) -> rebuildOnly(view.get(0))).search("unknown"))
+                .extracting(KnowledgebaseEntry::getContent)
+                .containsExactly("unverified");
+        assertUnknown(spans.get(4));
+        view.removeIf(hit -> hit == unknown);
+        assertThat(kb.search("cache")).isSameAs(view).containsExactly(cache);
+        assertKnown(spans.get(5), 1);
+        assertThat(spans.get(5).getAttributes().toString()).contains("known-cache");
+        assertThat(opaque.reads).isZero();
+        assertThat(opaque.sizes).isZero();
+        assertCustomDurations(2, 1, 1);
+    }
+
+    @Test
+    void resultViewNestedRemovalInvalidatesBothViews() throws Exception {
+        checkViewRemoval(true);
+    }
+
+    @Test
+    @SetEnvironmentVariable(key = "ADK_CAPTURE_MESSAGE_CONTENT_IN_SPANS", value = "false")
+    void resultViewNestedRemovalWithoutCapture() throws Exception {
+        checkViewRemoval(false);
+    }
+
+    private void checkViewRemoval(boolean capture) throws Exception {
+        var rejected = rejectedHit();
+        var cache =
+                KnowledgeTelemetry.independentHit(
+                        new KnowledgebaseEntry("retained-cache", Map.of()));
+        var root = KnowledgeTelemetry.<KnowledgebaseEntry>mutableResults();
+        root.addAll(List.of(rejected, cache, rejected, cache, rejected));
+        var parent = root.subList(1, 4);
+        var child = parent.subList(1, 3);
+        for (var view : List.of(parent, child)) {
+            assertThat(KnowledgeTelemetry.forward(List.of(rejected), view)).isSameAs(view);
+        }
+        var kb = custom((q, k) -> q.equals("parent") ? parent : child);
+        assertThat(child.removeIf(hit -> false)).isFalse();
+        assertThat(kb.search("parent")).containsExactly(cache, rejected, cache);
+        assertThat(kb.search("child")).containsExactly(rejected, cache);
+        assertRejected(spans.get(2));
+        assertRejected(spans.get(3));
+        assertThat(child.removeIf(hit -> hit == rejected)).isTrue();
+        assertThat(kb.search("parent")).isSameAs(parent).containsExactly(cache, cache);
+        assertThat(kb.search("child")).isSameAs(child).containsExactly(cache);
+        assertThat(root).containsExactly(rejected, cache, cache, rejected);
+        for (int i = 4; i <= 5; i++) {
+            var span = spans.get(i);
+            assertKnown(span, 6 - i);
+            var attrs = span.getAttributes().toString();
+            assertThat(attrs.contains("retained-cache")).isEqualTo(capture);
+            assertThat(attrs.contains(i == 4 ? "parent" : "child")).isEqualTo(capture);
+            assertThat(attrs).doesNotContain("found");
+        }
+        assertCustomDurations(0, 2, 2);
+    }
+
+    @Test
+    void resultViewRootReplacementInvalidatesParentAndChild() throws Exception {
+        checkViewReplacement(true);
+    }
+
+    @Test
+    void resultViewChildReplacementInvalidatesParentAndChild() throws Exception {
+        checkViewReplacement(false);
+    }
+
+    private void checkViewReplacement(boolean viaRoot) throws Exception {
+        var rejected = rejectedHit();
+        var cache = KnowledgeTelemetry.independentHit(new KnowledgebaseEntry("cached", Map.of()));
+        var unknown = new KnowledgebaseEntry("unverified-content", Map.of());
+        var root = KnowledgeTelemetry.<KnowledgebaseEntry>mutableResults();
+        root.addAll(List.of(rejected, cache, cache, rejected));
+        var parent = root.subList(1, 3);
+        var child = parent.subList(1, 2);
+        KnowledgeTelemetry.independent(parent, 2);
+        KnowledgeTelemetry.independent(child, 1);
+        var kb = custom((q, k) -> q.equals("parent") ? parent : child);
+        var editor = viaRoot ? root : child;
+        int offset = viaRoot ? 2 : 0;
+        assertThat(editor.set(offset, unknown)).isSameAs(cache);
+        assertThat(kb.search("parent")).isSameAs(parent).containsExactly(cache, unknown);
+        assertThat(kb.search("child")).isSameAs(child).containsExactly(unknown);
+        assertUnknown(spans.get(2));
+        assertUnknown(spans.get(3));
+        assertThat(editor.set(offset, rejected)).isSameAs(unknown);
+        assertThat(kb.search("parent")).containsExactly(cache, rejected);
+        assertThat(kb.search("child")).containsExactly(rejected);
+        assertRejected(spans.get(4));
+        assertRejected(spans.get(5));
+        KnowledgeTelemetry.forward(List.of(rejected), parent);
+        KnowledgeTelemetry.forward(List.of(rejected), child);
+        assertThat(editor.set(offset, cache)).isSameAs(rejected);
+        assertThat(kb.search("parent")).containsExactly(cache, cache);
+        assertThat(kb.search("child")).containsExactly(cache);
+        assertKnown(spans.get(6), 2);
+        assertKnown(spans.get(7), 1);
+        assertThat(spans.get(7).getAttributes().toString()).contains("cached", "child");
+        assertCustomDurations(2, 2, 2);
+    }
+
+    @Test
     void filteredRebuildKeepsUnknownSeparateFromIndependentCache() throws Exception {
         checkFilteredRebuild(true);
     }

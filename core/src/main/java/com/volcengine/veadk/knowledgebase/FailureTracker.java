@@ -83,23 +83,50 @@ final class FailureTracker {
 
     private static boolean materialized(List<?> list) {
         return list instanceof ImmutableList<?>
-                || list instanceof MutableResults<?>
+                || list instanceof Tracked
                 || MUTABLE.contains(list.getClass())
                 || IMMUTABLE.contains(list.getClass());
     }
 
+    // Batch evidence is stored on SDK lists and their views so it can expire
+    // on edits. A weak identity key alone cannot distinguish two versions.
+    private interface Tracked {
+        Outcome origin();
+
+        void setOrigin(Outcome origin);
+    }
+
     // AbstractList routes iterator, subList and bulk edits through these same
     // operations. ArrayList.modCount alone misses replacements such as set().
-    static final class MutableResults<E> extends AbstractList<E> implements RandomAccess {
+    static final class MutableResults<E> extends AbstractList<E> implements RandomAccess, Tracked {
         private final ArrayList<E> data = new ArrayList<>();
         // Both success and rejection belong to this exact version of the list.
         private Outcome origin;
         private boolean edited;
+        // Only lists with registered views need edit history. Keep positions,
+        // never hits or references to views, and bound the history and lookup.
+        private int[] edits;
+        private long revision;
+
+        @Override
+        public Outcome origin() {
+            return origin;
+        }
+
+        @Override
+        public void setOrigin(Outcome origin) {
+            this.origin = origin;
+        }
 
         private void invalidate() {
+            invalidate(-1);
+        }
+
+        private void invalidate(int index) {
+            if (edits != null) edits[(int) (revision++ % edits.length)] = index;
             // An edit can expose an unchecked tail. Require evidence from the
             // surviving entries instead of treating them as a new clean list.
-            edited = !data.isEmpty() && (edited || origin != null);
+            edited = !data.isEmpty() && (edited || origin != null || edits != null);
             origin = null;
         }
 
@@ -116,7 +143,7 @@ final class FailureTracker {
         @Override
         public E set(int index, E value) {
             E old = data.set(index, value);
-            invalidate();
+            invalidate(index);
             return old;
         }
 
@@ -146,7 +173,7 @@ final class FailureTracker {
 
         @Override
         public List<E> subList(int from, int to) {
-            return new ResultView<>(super.subList(from, to));
+            return new ResultView<>(this, from, super.subList(from, to));
         }
 
         @Override
@@ -161,11 +188,39 @@ final class FailureTracker {
 
     // Retain AbstractList's bookkeeping for every ancestor and iterator. Its
     // default view removeIf would otherwise shift the entire tail per match.
-    private static final class ResultView<E> extends ForwardingList<E> implements RandomAccess {
+    private static final class ResultView<E> extends ForwardingList<E>
+            implements RandomAccess, Tracked {
+        private final MutableResults<E> root;
+        private final int offset;
         private final List<E> view;
+        private Outcome origin;
+        private long revision;
 
-        ResultView(List<E> view) {
+        ResultView(MutableResults<E> root, int offset, List<E> view) {
+            this.root = root;
+            this.offset = offset;
             this.view = view;
+        }
+
+        @Override
+        public void setOrigin(Outcome origin) {
+            if (root.edits == null) root.edits = new int[MAX_PROOF_HITS];
+            revision = root.revision;
+            this.origin = origin;
+        }
+
+        @Override
+        public Outcome origin() {
+            if (origin == null) return null;
+            // A structural change (-1) affects every surviving ancestor. A set
+            // through any alias affects just views containing that root index.
+            long changes = root.revision - revision;
+            if (changes > root.edits.length) return null;
+            for (int i = 0; i < changes; i++) {
+                int index = root.edits[(int) ((revision + i) % root.edits.length)];
+                if (index < 0 || (index >= offset && index < offset + view.size())) return null;
+            }
+            return origin;
         }
 
         @Override
@@ -175,7 +230,7 @@ final class FailureTracker {
 
         @Override
         public List<E> subList(int from, int to) {
-            return new ResultView<>(view.subList(from, to));
+            return new ResultView<>(root, offset + from, view.subList(from, to));
         }
 
         @Override
@@ -200,21 +255,22 @@ final class FailureTracker {
     }
 
     private static boolean stable(List<?> result) {
-        return result instanceof MutableResults<?>
+        return result instanceof Tracked
                 || result instanceof ImmutableList<?>
                 || IMMUTABLE.contains(result.getClass());
     }
 
     private Outcome batchOrigin(List<?> list) {
-        return list instanceof MutableResults<?> batch ? batch.origin : sources.get(list);
+        return list instanceof Tracked batch ? batch.origin() : sources.get(list);
     }
 
-    private Outcome bind(List<?> list, Outcome origin) {
-        if (list instanceof MutableResults<?> batch) {
-            batch.origin = batch.origin == null ? origin : batch.origin.merge(origin);
-            return batch.origin;
+    private void bind(List<?> list, Outcome origin) {
+        if (list instanceof Tracked batch) {
+            Outcome previous = batch.origin();
+            batch.setOrigin(previous == null ? origin : previous.merge(origin));
+        } else {
+            sources.merge(list, origin, Outcome::merge);
         }
-        return sources.merge(list, origin, Outcome::merge);
     }
 
     // A shared empty singleton cannot carry an individual call's outcome.
@@ -238,16 +294,27 @@ final class FailureTracker {
         if (result == null) return null;
         Outcome outcome = originOf(source);
         boolean inMemory = materialized(result);
+        boolean unknownSource = outcome.unknown();
         if (outcome.count() != null) {
             // Never inspect a lazy destination. It keeps its own evidence, if any.
             if (!inMemory) return result;
             outcome = verifyReorder(source, result, outcome);
         }
-        if (inMemory && result.isEmpty() && !(result instanceof MutableResults<?>)) {
+        if (inMemory && result.isEmpty() && !(result instanceof Tracked)) {
             return outcome.count() != null ? result : new MarkedEmpty<>(result, outcome);
         }
-        Outcome merged = bind(result, outcome);
-        if (merged.unknown()) rememberHits(result, Outcome.UNKNOWN);
+        // An earlier rejection still wins for the batch. It must not suppress
+        // unknown provenance for a different hit that may later be selected.
+        if (outcome.unknown() && inMemory) {
+            // For a reorder too large to verify, keep the existing preview-only
+            // fallback. Explicit unknown sources use the full provenance budget.
+            int budget =
+                    unknownSource || result.size() <= MAX_PROOF_HITS
+                            ? MAX_PROOF_HITS
+                            : KnowledgePreview.MAX_HITS;
+            rememberHits(result, Outcome.UNKNOWN, budget);
+        }
+        bind(result, outcome);
         return result;
     }
 
@@ -319,11 +386,9 @@ final class FailureTracker {
         return false;
     }
 
-    private void rememberHits(List<?> list, Outcome origin) {
+    private void rememberHits(List<?> list, Outcome origin, int budget) {
         if (!materialized(list)) return;
-        int limit =
-                Math.min(
-                        list.size(), origin.unknown() ? KnowledgePreview.MAX_HITS : MAX_PROOF_HITS);
+        int limit = Math.min(list.size(), budget);
         if (list.getClass() == COPIES) limit = Math.min(limit, 1);
         for (int i = 0; i < limit; i++) {
             Object hit = list.get(i);
@@ -344,9 +409,9 @@ final class FailureTracker {
     void independent(List<?> result, int count) {
         if (result == null) return;
         Outcome origin = count < 0 ? Outcome.UNKNOWN : Outcome.success(count);
-        if (result instanceof MutableResults<?> batch) batch.origin = origin;
+        if (result instanceof Tracked batch) batch.setOrigin(origin);
         else sources.put(result, origin);
-        rememberHits(result, count < 0 ? Outcome.UNKNOWN : Outcome.VERIFIED_HIT);
+        rememberHits(result, count < 0 ? Outcome.UNKNOWN : Outcome.VERIFIED_HIT, MAX_PROOF_HITS);
     }
 
     void transport(List<?> result, String error) {
@@ -354,9 +419,7 @@ final class FailureTracker {
         if (error == null) {
             // Parsing has already registered every raw hit.
             if (materialized(result)) bind(result, Outcome.success(result.size()));
-        } else if (!(result instanceof MutableResults<?>)
-                && materialized(result)
-                && result.isEmpty()) {
+        } else if (!(result instanceof Tracked) && materialized(result) && result.isEmpty()) {
             mark(result, error);
         } else {
             bind(result, Outcome.rejected(error));
@@ -499,9 +562,12 @@ final class FailureTracker {
         // Check only references already in memory. A clean prefix cannot prove
         // that an unseen tail is clean, even if no failure occurred on this thread.
         boolean unknown = origin != null && origin.unknown();
+        boolean view = result instanceof ResultView<?>;
         boolean needsProof =
-                origin == null && result instanceof MutableResults<?> batch && batch.edited;
-        for (int i = 0; i < Math.min(size, KnowledgePreview.MAX_HITS); i++) {
+                origin == null
+                        && (view || result instanceof MutableResults<?> batch && batch.edited);
+        int limit = view ? MAX_PROOF_HITS : KnowledgePreview.MAX_HITS;
+        for (int i = 0; i < Math.min(size, limit); i++) {
             E hit = result.get(i);
             if (hit != null) {
                 Outcome item = hitOrigin(hit);
@@ -511,11 +577,10 @@ final class FailureTracker {
                     unknown |= item.unknown();
                 }
             }
-            if (preview != null) preview.add(hit);
+            if (preview != null && i < KnowledgePreview.MAX_HITS) preview.add(hit);
         }
         if (unknown) return Outcome.UNKNOWN;
-        if (size > KnowledgePreview.MAX_HITS
-                && (origin == null || origin.count() != size || !stable(result)))
+        if (size > limit && (origin == null || origin.count() != size || !stable(result)))
             return Outcome.UNKNOWN;
         return Outcome.success(size);
     }

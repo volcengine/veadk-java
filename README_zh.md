@@ -386,6 +386,10 @@ export MODEL_AGENT_API_KEY="<your-ark-api-key>"
   两个大列表或建立大小不受限的身份映射。
   若已知第 21 条是被拒的原始命中，可用 `KnowledgeTelemetry.forward(List.of(retainedHit), reordered)`
   传递这一信息，无需读取下一页。过滤后只传递保留项的来源，避免把已丢弃的错误传给缓存条目。
+- 将多份来源合到同一个新列表时，对每份保留的来源分别调用 `forward`。只要有被拒命中，无论调用顺序
+  如何，整批都记为失败。之后单独筛出未知来源中未经确认的条目时，这些条目仍记为未知。被拒命中和
+  已确认的独立缓存各自保留原有凭据。对于惰性输出或超过 64 项核验范围的命中，请在构造结果时按下文
+  的方法逐项传递来源。
 - 过滤未知批次时，未能确认来源的条目仍应保留原批次的未知状态。若适配器从不透明列表或检查范围外
   取到了这样的条目，先用 `KnowledgeTelemetry.forward(parent, List.of(retainedHit))` 传递来源，
   再用 `forwardHit` 重建。自定义 record 和反序列化的 Viking 命中也适用。即使原件出现在前 20 项中，
@@ -394,8 +398,10 @@ export MODEL_AGENT_API_KEY="<your-ark-api-key>"
 - 结果全部由独立缓存替换时，用已有的命中数返回
   `KnowledgeTelemetry.independent(cacheResults, knownCount)`，无需加载惰性文档。
   对于较长的内存列表，可使用不可变列表，或用 `KnowledgeTelemetry.mutableResults()` 创建可变列表，
-  填充完成后再调用 `independent`。修改列表后，即使长度不变，原批次的成功和失败凭据也会失效。
-  检索会按仍保留的命中重新判断，无法确认的尾部仍记为未知。普通可变列表无法证明尾部没有被替换。
+  填充完成后再调用 `independent`。修改列表会使原批次和受影响的 `subList` 视图的成功或失败凭据失效。
+  即使长度不变，通过根列表或重叠视图替换成员也会触发失效。过滤时若没有删除任何成员，凭据继续有效。
+  视图凭据失效后，遥测最多核验内存中保留的 64 项，成功时最多预览 20 项。无法确认的尾部仍记为未知。
+  普通可变列表无法证明尾部没有被替换。
 
 Viking 保持元数据的 `Map<String, String>` 类型，
 根据 `point_id` 和原始分数补入缺失的 `id` 和 `score`，包括零分。已有元数据优先。
