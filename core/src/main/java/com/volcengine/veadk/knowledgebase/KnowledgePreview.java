@@ -12,7 +12,7 @@ import java.util.Map;
 
 final class KnowledgePreview {
     private static final int MAX_TEXT = 1024;
-    private static final int MAX_HITS = 20;
+    static final int MAX_HITS = 20;
     private static final int MAX_ID = 256;
 
     private KnowledgePreview() {}

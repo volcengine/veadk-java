@@ -7,12 +7,12 @@ import io.opentelemetry.context.ContextKey;
 import io.reactivex.rxjava3.core.Single;
 import io.reactivex.rxjava3.schedulers.Schedulers;
 import java.io.IOException;
-import java.lang.ref.WeakReference;
 import java.time.Instant;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
+import java.util.function.BooleanSupplier;
 import java.util.function.Function;
 
 /** Per execution, including each subscription to the same cold Single. */
@@ -30,17 +30,17 @@ final class Retrieval implements AutoCloseable {
         FINISHED
     }
 
-    private State state = State.ACTIVE;
+    private volatile State state = State.ACTIVE;
 
-    private Retrieval(Context execution, Retrieval assembledWithin) {
-        var current = execution.get(KEY);
-        var parent = current != null ? current : assembledWithin;
+    private Retrieval(Context execution) {
+        // Only the execution context can establish a parent for cancellation.
+        var parent = execution.get(KEY);
         treeLock = parent == null ? new Object() : parent.treeLock;
         synchronized (treeLock) {
             if (parent != null && parent.state == State.ACTIVE) {
                 enclosing = parent;
                 parent.children.push(this);
-            } else if (current != null && current.state == State.CANCELLED) {
+            } else if (parent != null && parent.state == State.CANCELLED) {
                 state = State.CANCELLED;
             }
         }
@@ -48,8 +48,8 @@ final class Retrieval implements AutoCloseable {
 
     static List<KnowledgebaseEntry> sync(BaseKnowledgebaseBackend backend, String query, int topK)
             throws IOException {
-        try (var retrieval = new Retrieval(Context.current(), null)) {
-            return retrieval.search(backend, query, topK, Function.identity());
+        try (var retrieval = new Retrieval(Context.current())) {
+            return retrieval.search(backend, query, topK, Function.identity(), () -> false);
         }
     }
 
@@ -58,9 +58,6 @@ final class Retrieval implements AutoCloseable {
             String query,
             int topK,
             Function<List<KnowledgebaseEntry>, T> convert) {
-        // A worker can have its own span but still return a result to an active enclosing
-        // retrieval. Never retain the assembly span or use it as a new subscriber's parent.
-        var enclosing = new WeakReference<>(Context.current().get(KEY));
         Function<List<KnowledgebaseEntry>, T> checked =
                 entries ->
                         convert.apply(
@@ -69,13 +66,15 @@ final class Retrieval implements AutoCloseable {
         return Single.create(
                 emitter -> {
                     T result;
-                    try (var retrieval = new Retrieval(Context.current(), enclosing.get())) {
+                    try (var retrieval = new Retrieval(Context.current())) {
                         // Disposal gates the emitter before the cancellation callback runs.
                         emitter.setCancellable(retrieval::cancel);
                         if (emitter.isDisposed()) return;
-                        result = retrieval.search(backend, query, topK, checked);
+                        result =
+                                retrieval.search(
+                                        backend, query, topK, checked, emitter::isDisposed);
                     }
-                    emitter.onSuccess(result);
+                    if (!emitter.isDisposed()) emitter.onSuccess(result);
                 });
     }
 
@@ -83,13 +82,17 @@ final class Retrieval implements AutoCloseable {
             BaseKnowledgebaseBackend backend,
             String query,
             int topK,
-            Function<List<KnowledgebaseEntry>, T> convert)
+            Function<List<KnowledgebaseEntry>, T> convert,
+            BooleanSupplier disposed)
             throws IOException {
         try (var observation =
                 KnowledgeTelemetry.retrieval(
                         Context.current().with(KEY, this), backend, query, topK)) {
             try {
                 var entries = backend.search(query, topK);
+                // A blocking backend can finish after disposal. Converting that discarded
+                // result could otherwise send an undeliverable exception to RxJavaPlugins.
+                if (disposed.getAsBoolean()) return null;
                 // Include the tool's immutable copy in the operation and forward the list
                 // actually returned to its caller, even when it is an empty failure.
                 T result = convert.apply(entries);
@@ -154,9 +157,11 @@ final class Retrieval implements AutoCloseable {
     }
 
     void mark(List<?> result, String error) {
-        synchronized (treeLock) {
-            if (state == State.ACTIVE) failures.mark(result, error);
-        }
+        if (state == State.ACTIVE) failures.mark(result, error);
+    }
+
+    <T> List<T> forward(List<T> entries, String error) {
+        return state == State.ACTIVE ? failures.forward(entries, error) : entries;
     }
 
     String failure(List<?> result) {

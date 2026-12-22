@@ -181,6 +181,39 @@ class VikingKnowledgebaseWrapperTest {
     }
 
     @Test
+    void signedSearchSkipsOnlyPointIdsWithMalformedUtf8() {
+        byte[] body =
+                """
+                {"data":{"result_list":[
+                    {"point_id":"p!","content":"first","score":0},
+                    {"point_id":"p?","content":"second"},
+                    {"point_id":"p\uFFFD","content":"bad!"},
+                    {"point_id":"p\\uFFFD"},
+                    {"point_id":"p!","doc_info":{"doc_meta":"[{\\"field_name\\":\\"id\\",\\"field_value\\":\\"existing\\"}]"}}
+                ]}}
+                """
+                        .getBytes(StandardCharsets.UTF_8);
+        for (int i = 0; i < body.length; i++) {
+            if (body[i] == '!') body[i] = (byte) 0xff;
+            if (body[i] == '?') body[i] = (byte) 0x80;
+        }
+        Mockito.doReturn(new RawResponse(body, 0, null))
+                .when(vikingKnowledgebaseWrapper)
+                .json(anyString(), isNull(), anyString());
+
+        var hits = vikingKnowledgebaseWrapper.searchKnowledge("fixture", "q", 5, null, true, 3);
+        assertEquals(5, hits.size());
+        assertEquals("first", hits.get(0).getContent());
+        assertEquals("0", hits.get(0).getMetadata().get("score"));
+        assertFalse(hits.get(0).getMetadata().containsKey("id"));
+        assertFalse(hits.get(1).getMetadata().containsKey("id"));
+        assertEquals("p\uFFFD", hits.get(2).getMetadata().get("id"));
+        assertEquals("bad\uFFFD", hits.get(2).getContent());
+        assertEquals("p\uFFFD", hits.get(3).getMetadata().get("id"));
+        assertEquals("existing", hits.get(4).getMetadata().get("id"));
+    }
+
+    @Test
     void searchKnowledge_withApiKey_postsBearerRequest() throws Exception {
         CapturingTransport transport =
                 new CapturingTransport(

@@ -152,8 +152,12 @@ public final class KnowledgeTelemetry implements AutoCloseable {
     public static <T> List<T> forward(List<?> source, List<T> converted) {
         var current = Context.current().get(Retrieval.KEY);
         if (current != null) {
-            var error = current.failure(source);
-            if (error != null) current.mark(converted, error);
+            try {
+                var error = current.failure(source);
+                if (error != null) return current.forward(converted, error);
+            } catch (RuntimeException ignored) {
+                // Instrumentation must not turn inspection of a lazy list into a business error.
+            }
         }
         return converted;
     }

@@ -21,6 +21,10 @@ public class KnowledgebaseEntry {
     private String content;
     private Map<String, String> metadata;
 
+    // A tool response may copy the list on another thread. Carry only the rejection
+    // category with each hit, outside user metadata and serialization.
+    transient String retrievalError;
+
     public KnowledgebaseEntry(String content, Map<String, String> metadata) {
         this.content = content;
         this.metadata = metadata;

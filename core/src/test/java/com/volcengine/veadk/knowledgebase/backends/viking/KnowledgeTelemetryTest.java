@@ -839,6 +839,246 @@ class KnowledgeTelemetryTest {
     }
 
     @Test
+    void preassembledWorkerResultStillCarriesRejection() throws Exception {
+        var work =
+                viking(() -> ok(HIT.replace("\"code\":0", "\"code\":42")))
+                        .searchAsync("inner")
+                        .subscribeOn(Schedulers.io());
+        var outer = custom((query, topK) -> work.blockingGet());
+        assertThat(outer.search("outer").get(0).getContent()).isEqualTo("found");
+        assertThat(spans)
+                .hasSize(3)
+                .allSatisfy(
+                        span -> {
+                            assertThat(
+                                            span.getAttributes()
+                                                    .get(AttributeKey.stringKey("error.type")))
+                                    .isEqualTo("VikingBusinessError");
+                            assertThat(span.getAttributes().toString())
+                                    .doesNotContain(
+                                            "found",
+                                            "gen_ai.retrieval.documents",
+                                            "gen_ai.retrieval.query.text",
+                                            "veadk.retrieval.result_count");
+                        });
+        var points = metric(RETRIEVAL_DURATION).getHistogramData().getPoints();
+        assertThat(points)
+                .hasSize(2)
+                .allSatisfy(
+                        point -> {
+                            assertThat(point.getCount()).isOne();
+                            assertThat(
+                                            point.getAttributes()
+                                                    .get(AttributeKey.stringKey("error.type")))
+                                    .isEqualTo("VikingBusinessError");
+                        });
+    }
+
+    @Test
+    void lazyForwardDoesNotHoldCancellationLock() throws Exception {
+        var failed = wrapper(() -> ok("{\"code\":42,\"data\":{}}"));
+        var inspecting = new CountDownLatch(1);
+        var interrupted = new CountDownLatch(1);
+        var cleanup = new CountDownLatch(1);
+        var worker = Executors.newSingleThreadExecutor();
+        var disposer = Executors.newSingleThreadExecutor();
+        var exported = new CountDownLatch(2);
+        onExport = exported::countDown;
+        try {
+            var kb =
+                    custom(
+                            (query, topK) -> {
+                                var source =
+                                        failed.searchKnowledge(
+                                                "fixture", query, topK, null, false, 0);
+                                return KnowledgeTelemetry.forward(
+                                        source,
+                                        new java.util.AbstractList<KnowledgebaseEntry>() {
+                                            public int size() {
+                                                inspecting.countDown();
+                                                try {
+                                                    cleanup.await();
+                                                } catch (InterruptedException ex) {
+                                                    interrupted.countDown();
+                                                    Thread.currentThread().interrupt();
+                                                }
+                                                return 0;
+                                            }
+
+                                            public KnowledgebaseEntry get(int index) {
+                                                throw new IndexOutOfBoundsException();
+                                            }
+                                        });
+                            });
+            var observer =
+                    kb.searchAsync("query").subscribeOn(Schedulers.from(worker, true)).test();
+            assertThat(inspecting.await(5, TimeUnit.SECONDS)).isTrue();
+            disposer.submit(observer::dispose).get(3, TimeUnit.SECONDS);
+            assertThat(interrupted.await(3, TimeUnit.SECONDS)).isTrue();
+            assertThat(exported.await(5, TimeUnit.SECONDS)).isTrue();
+            worker.submit(() -> {}).get(5, TimeUnit.SECONDS);
+            observer.assertNoValues().assertNoErrors();
+            duration(RETRIEVAL_DURATION, 1, "CancellationException");
+        } finally {
+            cleanup.countDown();
+            worker.shutdownNow();
+            disposer.shutdownNow();
+            worker.awaitTermination(5, TimeUnit.SECONDS);
+            disposer.awaitTermination(5, TimeUnit.SECONDS);
+        }
+    }
+
+    @Test
+    void preassembledToolResponseCarriesOnlyRejectedEntries() throws Exception {
+        var inner = viking(() -> ok(HIT.replace("\"code\":0", "\"code\":42")));
+        var task =
+                inner.searchKnowledgebase("inner")
+                        .map(response -> response.getKnowledgebaseEntries())
+                        .subscribeOn(Schedulers.io());
+        var outer =
+                custom(
+                        (query, topK) -> {
+                            var entries = new java.util.ArrayList<>(task.blockingGet());
+                            if (query.equals("replace")) {
+                                entries.set(0, new KnowledgebaseEntry("cached", Map.of()));
+                            }
+                            return entries;
+                        });
+        var rejected = outer.search("forward");
+        assertThat(rejected.get(0).getContent()).isEqualTo("found");
+        assertThat(JSONUtil.toJson(rejected))
+                .contains("found")
+                .doesNotContain("retrievalError", "VikingBusinessError");
+        assertThat(spans.get(2).getAttributes().get(AttributeKey.stringKey("error.type")))
+                .isEqualTo("VikingBusinessError");
+        assertThat(spans.get(2).getAttributes().toString())
+                .doesNotContain(
+                        "found", "gen_ai.retrieval.documents", "veadk.retrieval.result_count");
+        assertThat(outer.search("replace").get(0).getContent()).isEqualTo("cached");
+        assertThat(spans.get(5).getStatus().getStatusCode()).isEqualTo(StatusCode.UNSET);
+        assertThat(spans.get(5).getAttributes().toString()).contains("cached");
+    }
+
+    @Test
+    void failedForwardDoesNotBreakLazyCaller() throws Exception {
+        var failed = wrapper(() -> ok("{\"code\":42,\"data\":{}}"));
+        var kb =
+                custom(
+                        (query, topK) -> {
+                            var source =
+                                    failed.searchKnowledge("fixture", query, topK, null, false, 0);
+                            return KnowledgeTelemetry.forward(
+                                    source,
+                                    new java.util.AbstractList<KnowledgebaseEntry>() {
+                                        public int size() {
+                                            throw new IllegalStateException("not loaded");
+                                        }
+
+                                        public KnowledgebaseEntry get(int index) {
+                                            return new KnowledgebaseEntry("unavailable", Map.of());
+                                        }
+                                    });
+                        });
+        assertThat(kb.search("query").get(0).getContent()).isEqualTo("unavailable");
+        assertThat(spans.get(1).getAttributes().toString())
+                .doesNotContain("unavailable", "gen_ai.retrieval.documents");
+    }
+
+    @Test
+    void cancellingAssemblerDoesNotCancelIndependentSubscriber() throws Exception {
+        var assembled = new CountDownLatch(1);
+        var subscribed = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var request =
+                new AtomicReference<io.reactivex.rxjava3.core.Single<List<KnowledgebaseEntry>>>();
+        var inner =
+                viking(
+                        () -> {
+                            subscribed.countDown();
+                            Uninterruptibles.awaitUninterruptibly(release);
+                            return ok(HIT);
+                        });
+        var assembler =
+                custom(
+                        (query, topK) -> {
+                            request.set(inner.searchAsync("independent"));
+                            assembled.countDown();
+                            Uninterruptibles.awaitUninterruptibly(release);
+                            return List.of();
+                        });
+        var a = Executors.newSingleThreadExecutor();
+        var b = Executors.newSingleThreadExecutor();
+        var parent = sdk.getTracer("test").spanBuilder("subscriber").startSpan();
+        var exported = new CountDownLatch(3);
+        onExport = exported::countDown;
+        try {
+            var first = assembler.searchAsync("assemble").subscribeOn(Schedulers.from(a)).test();
+            assertThat(assembled.await(5, TimeUnit.SECONDS)).isTrue();
+            var hits =
+                    b.submit(
+                            () -> {
+                                try (var scope = parent.makeCurrent()) {
+                                    return request.get().blockingGet();
+                                }
+                            });
+            assertThat(subscribed.await(5, TimeUnit.SECONDS)).isTrue();
+            first.dispose();
+            release.countDown();
+            assertThat(hits.get(5, TimeUnit.SECONDS)).hasSize(1);
+            assertThat(exported.await(5, TimeUnit.SECONDS)).isTrue();
+            assertThat(spans)
+                    .filteredOn(s -> s.getTraceId().equals(parent.getSpanContext().getTraceId()))
+                    .hasSize(2)
+                    .allSatisfy(
+                            s ->
+                                    assertThat(s.getStatus().getStatusCode())
+                                            .isEqualTo(StatusCode.UNSET));
+        } finally {
+            release.countDown();
+            a.shutdownNow();
+            b.shutdownNow();
+            a.awaitTermination(5, TimeUnit.SECONDS);
+            b.awaitTermination(5, TimeUnit.SECONDS);
+            parent.end();
+        }
+    }
+
+    @Test
+    void disposedToolSkipsLateResponseConversion() throws Exception {
+        var entered = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var worker = Executors.newSingleThreadExecutor();
+        var exported = new CountDownLatch(1);
+        onExport = exported::countDown;
+        var unhandled = new CopyOnWriteArrayList<Throwable>();
+        var previous = io.reactivex.rxjava3.plugins.RxJavaPlugins.getErrorHandler();
+        io.reactivex.rxjava3.plugins.RxJavaPlugins.setErrorHandler(unhandled::add);
+        try {
+            var tool =
+                    custom(
+                            (query, topK) -> {
+                                entered.countDown();
+                                Uninterruptibles.awaitUninterruptibly(release);
+                                return Collections.singletonList(null);
+                            });
+            var observer =
+                    tool.searchKnowledgebase("late").subscribeOn(Schedulers.from(worker)).test();
+            assertThat(entered.await(5, TimeUnit.SECONDS)).isTrue();
+            observer.dispose();
+            release.countDown();
+            worker.submit(() -> {}).get(5, TimeUnit.SECONDS);
+            assertThat(exported.await(5, TimeUnit.SECONDS)).isTrue();
+            observer.assertNoValues().assertNoErrors();
+            assertThat(unhandled).isEmpty();
+            duration(RETRIEVAL_DURATION, 1, "CancellationException");
+        } finally {
+            release.countDown();
+            worker.shutdownNow();
+            io.reactivex.rxjava3.plugins.RxJavaPlugins.setErrorHandler(previous);
+        }
+    }
+
+    @Test
     void workerSpanDoesNotHideEnclosingFailure() throws Exception {
         var inner = viking(() -> new RawResponse(null, 10005, null, null, 503));
         var outer =

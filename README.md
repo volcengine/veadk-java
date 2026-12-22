@@ -376,9 +376,12 @@ creator's trace. Plain `subscribeOn` does not propagate the subscribing
 thread's context. For an existing executor, use
 `Schedulers.from(Context.taskWrapping(executor))` to propagate it.
 
-Disposing a subscription cancels active observations, including nested
-searches. Export runs asynchronously with the cancellation timestamp.
-A blocking backend that ignores interruption may still finish later.
+Disposing a subscription cancels active observations in its execution
+context, including nested searches. Creating a cold search inside another
+request does not give that request control of independent subscriptions.
+Export runs asynchronously with the cancellation timestamp. A blocking
+backend that ignores interruption may finish later. Disposed subscriptions
+discard the late result before converting the tool response.
 
 Success records `veadk.retrieval.result_count`, including zero. Failures record
 `error.type` and omit the count and previews. This includes known Viking errors
@@ -386,12 +389,16 @@ for which the existing API returns an empty list. An empty response body,
 a non-object root, a non-object `data` or hit, or a non-null `result_list`
 of the wrong type records `VikingInvalidResponse` without changing the
 returned list. When a wrapper forwards rejected hits, copying the list does
-not turn the retrieval into a success. Replacing all hits with new cache
-entries can produce a successful retrieval.
+not turn the retrieval into a success. Rejected hits in the preview retain
+their status across worker threads as long as the original entry objects
+are preserved. The marker stays out of serialized results and metadata.
+Replacing all hits with new cache entries can produce a successful retrieval.
 
 Viking keeps metadata as
 `Map<String, String>` and fills missing `id` and `score` from `point_id` and
-the original score, including zero. Existing metadata wins. A valid numeric
+the original score, including zero. Existing metadata wins. An AK/SK response
+with malformed UTF-8 in a point ID does not supply a new ID. A literal
+replacement character (U+FFFD) encoded in valid UTF-8 is preserved. A valid numeric
 score is represented as a number in the document preview.
 
 ### Content and privacy

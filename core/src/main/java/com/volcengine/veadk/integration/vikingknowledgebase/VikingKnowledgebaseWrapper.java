@@ -16,6 +16,7 @@
 package com.volcengine.veadk.integration.vikingknowledgebase;
 
 import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.volcengine.error.SdkError;
 import com.volcengine.helper.Const;
 import com.volcengine.model.ApiInfo;
@@ -31,6 +32,8 @@ import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse.BodyHandlers;
+import java.nio.ByteBuffer;
+import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
@@ -315,7 +318,7 @@ public class VikingKnowledgebaseWrapper extends BaseServiceImpl {
                 return observation.outcome(Arrays.asList());
             }
 
-            JsonNode rootNode = JSONUtil.parseJson(response.body());
+            JsonNode rootNode = response.parseBody();
             JsonNode code = rootNode.path("code");
             if ((code.isNumber() && code.doubleValue() != 0)
                     || (code.isTextual() && !"0".equals(code.textValue()))) {
@@ -382,14 +385,12 @@ public class VikingKnowledgebaseWrapper extends BaseServiceImpl {
 
     private VikingHttpResponse postWithAkSk(String action, String bodyStr) throws IOException {
         RawResponse response = json(action, null, bodyStr);
-        String body =
-                response.getData() == null
-                        ? ""
-                        : new String(response.getData(), StandardCharsets.UTF_8);
+        byte[] data = response.getData();
+        String body = data == null ? "" : new String(data, StandardCharsets.UTF_8);
         int status = response.getCode();
         if (status != SdkError.SUCCESS.getNumber() && response.getHttpCode() >= 400)
             status = response.getHttpCode();
-        return new VikingHttpResponse(status, body);
+        return new VikingHttpResponse(status, body, data);
     }
 
     private VikingHttpResponse postWithApiKey(String path, String bodyStr) throws IOException {
@@ -416,10 +417,16 @@ public class VikingKnowledgebaseWrapper extends BaseServiceImpl {
     static class VikingHttpResponse {
         private final int statusCode;
         private final String body;
+        private final byte[] signedBody;
 
         VikingHttpResponse(int statusCode, String body) {
+            this(statusCode, body, null);
+        }
+
+        private VikingHttpResponse(int statusCode, String body, byte[] signedBody) {
             this.statusCode = statusCode;
             this.body = body;
+            this.signedBody = signedBody;
         }
 
         boolean isSuccess() {
@@ -433,6 +440,32 @@ public class VikingKnowledgebaseWrapper extends BaseServiceImpl {
 
         String body() {
             return body;
+        }
+
+        JsonNode parseBody() throws IOException {
+            JsonNode root = JSONUtil.parseJson(body());
+            JsonNode hits = root.path("data").path("result_list");
+            if (signedBody == null || !hits.isArray() || body.indexOf('\uFFFD') < 0) return root;
+
+            // A literal U+FFFD is a valid ID character. Only an ID whose decoded value
+            // changes with the decoder's replacement character contains malformed bytes.
+            String alternate =
+                    StandardCharsets.UTF_8
+                            .newDecoder()
+                            .onMalformedInput(CodingErrorAction.REPLACE)
+                            .replaceWith("\uFFFC")
+                            .decode(ByteBuffer.wrap(signedBody))
+                            .toString();
+            if (body.equals(alternate)) return root;
+            JsonNode check = JSONUtil.parseJson(alternate).path("data").path("result_list");
+            for (int i = 0; i < hits.size(); i++) {
+                if (hits.get(i) instanceof ObjectNode hit
+                        && hit.path("point_id").isTextual()
+                        && !hit.path("point_id").equals(check.path(i).path("point_id"))) {
+                    hit.remove("point_id");
+                }
+            }
+            return root;
         }
     }
 
