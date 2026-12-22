@@ -10,6 +10,7 @@ import com.volcengine.veadk.knowledgebase.KnowledgeBase;
 import com.volcengine.veadk.knowledgebase.KnowledgeTelemetry;
 import com.volcengine.veadk.knowledgebase.KnowledgebaseEntry;
 import com.volcengine.veadk.knowledgebase.backends.BaseKnowledgebaseBackend;
+import com.volcengine.veadk.knowledgebase.backends.opensearch.OpensearchResultsFixture;
 import com.volcengine.veadk.trace.exporter.AttributeRewritingSpanExporter;
 import com.volcengine.veadk.utils.JSONUtil;
 import io.opentelemetry.api.GlobalOpenTelemetry;
@@ -31,7 +32,10 @@ import io.opentelemetry.sdk.metrics.data.AggregationTemporality;
 import io.opentelemetry.sdk.metrics.data.MetricData;
 import io.opentelemetry.sdk.metrics.export.CollectionRegistration;
 import io.opentelemetry.sdk.metrics.export.MetricReader;
+import io.opentelemetry.sdk.trace.ReadWriteSpan;
+import io.opentelemetry.sdk.trace.ReadableSpan;
 import io.opentelemetry.sdk.trace.SdkTracerProvider;
+import io.opentelemetry.sdk.trace.SpanProcessor;
 import io.opentelemetry.sdk.trace.data.SpanData;
 import io.opentelemetry.sdk.trace.export.SimpleSpanProcessor;
 import io.opentelemetry.sdk.trace.export.SpanExporter;
@@ -525,7 +529,23 @@ class KnowledgeTelemetryTest {
         assertThat(span.getAttributes().toString()).doesNotContain("question");
         duration(RETRIEVAL_DURATION, 1, "NullPointerException");
         assertThat(kb.search("question")).isNull();
-        assertThat(spans.get(1).getStatus().getStatusCode()).isEqualTo(StatusCode.UNSET);
+        assertUnknown(spans.get(1));
+        var points = metric(RETRIEVAL_DURATION).getHistogramData().getPoints();
+        assertThat(points)
+                .hasSize(2)
+                .allSatisfy(
+                        point -> {
+                            assertThat(point.getCount()).isOne();
+                            var attrs = point.getAttributes();
+                            var error = attrs.get(AttributeKey.stringKey("error.type"));
+                            var outcome =
+                                    attrs.get(AttributeKey.stringKey("veadk.retrieval.outcome"));
+                            if (error == null) assertThat(outcome).isEqualTo("unknown");
+                            else {
+                                assertThat(error).isEqualTo("NullPointerException");
+                                assertThat(outcome).isNull();
+                            }
+                        });
     }
 
     @Test
@@ -1028,12 +1048,109 @@ class KnowledgeTelemetryTest {
     }
 
     @Test
+    void openSearchSameSizeEditCannotRevalidateThroughForward() throws Exception {
+        checkMutableResult(true);
+    }
+
+    @Test
+    void openSearchSameSizeEditCannotReuseSuccess() throws Exception {
+        checkMutableResult(false);
+    }
+
+    private void checkMutableResult(boolean forward) throws Exception {
+        var source = OpensearchResultsFixture.search(21);
+        var rejected = rejectedHit();
+        var outer =
+                custom(
+                        (q, k) -> {
+                            if (q.equals("unchanged")) return source;
+                            if (q.equals("known"))
+                                return KnowledgeTelemetry.forward(
+                                        List.of(rejected), List.copyOf(source));
+                            if (q.equals("cache"))
+                                return KnowledgeTelemetry.independent(
+                                        Collections.nCopies(
+                                                21, new KnowledgebaseEntry("verified", Map.of())),
+                                        21);
+                            return forward
+                                    ? KnowledgeTelemetry.forward(source, List.copyOf(source))
+                                    : source;
+                        });
+        assertThat(outer.search("unchanged")).isSameAs(source);
+        assertKnown(spans.get(2), 21);
+        assertThat(spans.get(2).getAttributes().toString()).contains("opensearch-hit");
+        assertThat(source.set(20, rejected).getContent()).isEqualTo("opensearch-hit");
+        var edited = outer.search("modified");
+        assertThat(edited).hasSize(21);
+        assertThat(edited.get(20)).isSameAs(rejected);
+        if (!forward) assertThat(edited).isSameAs(source);
+        assertUnknown(spans.get(3));
+        assertThat(outer.search("known").get(20)).isSameAs(rejected);
+        assertRejected(spans.get(4));
+        assertThat(outer.search("cache")).hasSize(21);
+        assertKnown(spans.get(5), 21);
+        assertCustomDurations(1, 1, 2);
+    }
+
+    @Test
+    void cancelDuringClientSpanStartUsesOriginalCancellationTime() throws Exception {
+        checkBareClientCancellation(true);
+    }
+
+    @Test
     void bareClientRemainsCancellableWhenItsMiddleSearchReturns() throws Exception {
+        checkBareClientCancellation(false);
+    }
+
+    private void checkBareClientCancellation(boolean pauseOnStart) throws Exception {
         var entered = new CountDownLatch(1);
+        var resumeStart = new CountDownLatch(1);
+        var outerEnded = new CountDownLatch(2);
+        if (pauseOnStart) {
+            cleanup();
+            var gate =
+                    new SpanProcessor() {
+                        @Override
+                        public void onStart(Context parent, ReadWriteSpan span) {
+                            if (span.getName().equals(CLIENT)) {
+                                entered.countDown();
+                                Uninterruptibles.awaitUninterruptibly(resumeStart);
+                            }
+                        }
+
+                        @Override
+                        public boolean isStartRequired() {
+                            return true;
+                        }
+
+                        @Override
+                        public void onEnd(ReadableSpan span) {}
+
+                        @Override
+                        public boolean isEndRequired() {
+                            return false;
+                        }
+                    };
+            sdk =
+                    OpenTelemetrySdk.builder()
+                            .setTracerProvider(
+                                    SdkTracerProvider.builder()
+                                            .addSpanProcessor(gate)
+                                            .addSpanProcessor(
+                                                    SimpleSpanProcessor.create(exporter()))
+                                            .build())
+                            .setMeterProvider(
+                                    SdkMeterProvider.builder().registerMetricReader(reader).build())
+                            .buildAndRegisterGlobal();
+        }
         var middleReturned = new CountDownLatch(1);
         var release = new CountDownLatch(1);
         var exported = new CountDownLatch(3);
-        onExport = exported::countDown;
+        onExport =
+                () -> {
+                    exported.countDown();
+                    outerEnded.countDown();
+                };
         var worker = Executors.newSingleThreadExecutor();
         var client = Executors.newSingleThreadExecutor();
         var later = new AtomicReference<Callable<List<KnowledgebaseEntry>>>();
@@ -1043,7 +1160,7 @@ class KnowledgeTelemetryTest {
                         "fixture",
                         wrapper(
                                 () -> {
-                                    entered.countDown();
+                                    if (!pauseOnStart) entered.countDown();
                                     Uninterruptibles.awaitUninterruptibly(release);
                                     return ok(HIT);
                                 }),
@@ -1083,6 +1200,10 @@ class KnowledgeTelemetryTest {
             assertThat(middleReturned.await(5, TimeUnit.SECONDS)).isTrue();
             assertThat(spans).hasSize(1);
             pending.dispose();
+            if (pauseOnStart) {
+                assertThat(outerEnded.await(5, TimeUnit.SECONDS)).isTrue();
+                resumeStart.countDown();
+            }
             assertThat(exported.await(5, TimeUnit.SECONDS)).isTrue();
             assertThat(spans)
                     .extracting(SpanData::getName)
@@ -1093,6 +1214,8 @@ class KnowledgeTelemetryTest {
                             .findFirst()
                             .orElseThrow();
             assertThat(cancelled.getStatus().getStatusCode()).isEqualTo(StatusCode.ERROR);
+            if (pauseOnStart)
+                assertThat(cancelled.getEndEpochNanos()).isEqualTo(spans.get(1).getEndEpochNanos());
             assertThat(cancelled.getAttributes().get(AttributeKey.stringKey("error.type")))
                     .isEqualTo("CancellationException");
             assertThat(cancelled.getAttributes().toString())
@@ -1116,6 +1239,7 @@ class KnowledgeTelemetryTest {
                     .contains("independent")
                     .doesNotContain("CancellationException");
         } finally {
+            resumeStart.countDown();
             release.countDown();
             worker.shutdownNow();
             client.shutdownNow();
@@ -1417,6 +1541,266 @@ class KnowledgeTelemetryTest {
                                 rejected,
                                 "success",
                                 success));
+    }
+
+    private static final class OpaqueHits extends java.util.AbstractList<KnowledgebaseEntry> {
+        final List<KnowledgebaseEntry> data;
+        int reads;
+
+        OpaqueHits(KnowledgebaseEntry... entries) {
+            data = List.of(entries);
+        }
+
+        public KnowledgebaseEntry get(int index) {
+            reads++;
+            return data.get(index);
+        }
+
+        public int size() {
+            return data.size();
+        }
+    }
+
+    private static void assertUnknown(SpanData span) {
+        var attrs = span.getAttributes();
+        assertThat(span.getStatus().getStatusCode()).isEqualTo(StatusCode.UNSET);
+        assertThat(attrs.toString())
+                .doesNotContain(
+                        "gen_ai.retrieval.query.text",
+                        "gen_ai.retrieval.documents",
+                        "veadk.retrieval.result_count",
+                        "error.type",
+                        "found");
+        assertThat(attrs.get(AttributeKey.stringKey("veadk.retrieval.outcome")))
+                .isEqualTo("unknown");
+    }
+
+    private static void assertKnown(SpanData span, long count) {
+        var attrs = span.getAttributes();
+        assertThat(span.getStatus().getStatusCode()).isEqualTo(StatusCode.UNSET);
+        assertThat(attrs.toString()).doesNotContain("veadk.retrieval.outcome", "error.type");
+        assertThat(attrs.get(AttributeKey.longKey("veadk.retrieval.result_count")))
+                .isEqualTo(count);
+    }
+
+    private static void assertRejected(SpanData span) {
+        var attrs = span.getAttributes();
+        assertThat(span.getStatus().getStatusCode()).isEqualTo(StatusCode.ERROR);
+        assertThat(attrs.get(AttributeKey.stringKey("error.type")))
+                .isEqualTo("VikingBusinessError");
+        assertThat(attrs.toString())
+                .doesNotContain(
+                        "veadk.retrieval.outcome",
+                        "gen_ai.retrieval.query.text",
+                        "gen_ai.retrieval.documents",
+                        "veadk.retrieval.result_count",
+                        "found");
+    }
+
+    private KnowledgebaseEntry rejectedHit() throws IOException {
+        return viking(() -> ok(HIT.replace("\"code\":0", "\"code\":42"))).search("inner").get(0);
+    }
+
+    @Test
+    void opaqueToolCopyFindsRejectedTailDuringBusinessRead() throws Exception {
+        var rejected = rejectedHit();
+        var paged = new PagedResults(rejected);
+        var output =
+                custom((q, k) -> paged)
+                        .searchKnowledgebase("tool")
+                        .blockingGet()
+                        .getKnowledgebaseEntries();
+        assertThat(paged.reads).isEqualTo(21);
+        assertThat(paged.nextPageReads).isOne();
+        assertThat(output.get(20)).isSameAs(rejected);
+        assertRejected(spans.get(2));
+        assertThat(custom((q, k) -> output).search("outer")).isSameAs(output);
+        assertRejected(spans.get(3));
+    }
+
+    @Test
+    void openSearchIteratorAndViewEditsInvalidateSuccess() throws Exception {
+        var rejected = rejectedHit();
+        var throughView = OpensearchResultsFixture.search(21);
+        throughView.subList(20, 21).set(0, rejected);
+        assertThat(custom((q, k) -> throughView).search("view").get(20)).isSameAs(rejected);
+        assertUnknown(spans.get(2));
+        var throughIterator = OpensearchResultsFixture.search(21);
+        var cursor = throughIterator.listIterator(20);
+        cursor.next();
+        cursor.set(rejected);
+        assertThat(custom((q, k) -> throughIterator).search("iterator").get(20)).isSameAs(rejected);
+        assertUnknown(spans.get(3));
+        throughIterator.add(rejected);
+        assertThat(throughIterator.remove(21)).isSameAs(rejected);
+        assertThat(throughIterator).hasSize(21);
+    }
+
+    @Test
+    void filteredRebuildFromAnOpaqueParentCanCarryOnlyTheSelectedHit() throws Exception {
+        var rejected = rejectedHit();
+        var lost = new KnowledgebaseEntry(rejected.getContent(), rejected.getMetadata());
+        var source = new PagedResults(lost);
+        // The adapter, not telemetry, chose to fetch this item.
+        var retained = source.get(20);
+        var selected = KnowledgeTelemetry.forward(source, List.of(retained));
+        var rebuilt =
+                KnowledgeTelemetry.forwardHit(
+                        selected.get(0),
+                        new KnowledgebaseEntry(retained.getContent(), retained.getMetadata()));
+        var result = custom((q, k) -> List.of(rebuilt)).search("filtered");
+        assertThat(result.get(0).getContent()).isEqualTo("found");
+        assertThat(source.reads).isOne();
+        assertUnknown(spans.get(2));
+    }
+
+    @Test
+    void opaqueToolCopyPreservesImplicitUnknown() throws Exception {
+        checkOpaqueToolCopy();
+    }
+
+    @Test
+    @SetEnvironmentVariable(key = "ADK_CAPTURE_MESSAGE_CONTENT_IN_SPANS", value = "false")
+    void opaqueToolCopyPreservesImplicitUnknownWithoutCapture() throws Exception {
+        checkOpaqueToolCopy();
+    }
+
+    private void checkOpaqueToolCopy() throws Exception {
+        var original = rejectedHit();
+        var rebuilt = new KnowledgebaseEntry(original.getContent(), original.getMetadata());
+        var cache = new KnowledgebaseEntry("cache", Map.of());
+        KnowledgeTelemetry.independent(List.of(cache), 1);
+        var mixed = new OpaqueHits(rebuilt, cache);
+        var kb = custom((q, k) -> mixed);
+        assertThat(kb.search("direct")).isSameAs(mixed);
+        assertThat(mixed.reads).isZero();
+        assertUnknown(spans.get(2));
+        var copy = kb.searchKnowledgebase("tool").blockingGet().getKnowledgebaseEntries();
+        assertThat(mixed.reads).isEqualTo(2);
+        assertThat(copy).containsExactly(rebuilt, cache);
+        assertThat(copy.get(0).getMetadata()).isSameAs(original.getMetadata());
+        assertUnknown(spans.get(3));
+        assertThat(custom((q, k) -> copy).search("outer")).isSameAs(copy);
+        assertUnknown(spans.get(4));
+        var proven = new OpaqueHits(original, cache);
+        var rejected =
+                custom((q, k) -> proven)
+                        .searchKnowledgebase("proven")
+                        .blockingGet()
+                        .getKnowledgebaseEntries();
+        assertThat(proven.reads).isEqualTo(2);
+        assertThat(rejected).containsExactly(original, cache);
+        assertRejected(spans.get(5));
+        var fallback = custom((q, k) -> List.of(copy.get(1)));
+        assertThat(fallback.search("fallback")).containsExactly(cache);
+        assertKnown(spans.get(6), 1);
+        assertThat(custom((q, k) -> List.of(copy.get(0))).search("retained"))
+                .containsExactly(rebuilt);
+        assertUnknown(spans.get(7));
+        assertCustomDurations(4, 1, 1);
+    }
+
+    @Test
+    void unknownEmptyToolCopyDoesNotAffectSharedEmpty() throws Exception {
+        checkEmptyUnknown(false);
+    }
+
+    @Test
+    void unknownEmptyForwardDoesNotAffectSharedEmpty() throws Exception {
+        checkEmptyUnknown(true);
+    }
+
+    @Test
+    @SetEnvironmentVariable(key = "ADK_CAPTURE_MESSAGE_CONTENT_IN_SPANS", value = "false")
+    void unknownEmptyWithCaptureOff() throws Exception {
+        checkEmptyUnknown(true);
+    }
+
+    private void checkEmptyUnknown(boolean materialize) throws Exception {
+        var first = KnowledgeTelemetry.forward(new OpaqueHits(), new OpaqueHits());
+        List<KnowledgebaseEntry> shared = List.of();
+        var result = materialize ? KnowledgeTelemetry.forward(first, shared) : first;
+        var kb = custom((q, k) -> result);
+        assertThat(kb.search("unknown")).isEmpty();
+        assertUnknown(spans.get(0));
+        var unknown = kb.searchKnowledgebase("tool").blockingGet().getKnowledgebaseEntries();
+        assertThat(unknown).isEmpty();
+        assertUnknown(spans.get(1));
+        var success =
+                custom((q, k) -> shared)
+                        .searchKnowledgebase("success")
+                        .blockingGet()
+                        .getKnowledgebaseEntries();
+        assertKnown(spans.get(2), 0);
+        assertThat(success).isNotSameAs(unknown).isEmpty();
+        assertThat(custom((q, k) -> unknown).search("outer")).isSameAs(unknown);
+        assertUnknown(spans.get(3));
+        assertThat(custom((q, k) -> success).search("outer")).isSameAs(success);
+        assertKnown(spans.get(4), 0);
+        var points = metric(RETRIEVAL_DURATION).getHistogramData().getPoints();
+        assertThat(points)
+                .hasSize(2)
+                .allSatisfy(
+                        point -> {
+                            var attrs = point.getAttributes();
+                            assertThat(attrs.get(AttributeKey.stringKey("error.type"))).isNull();
+                            var outcome =
+                                    attrs.get(AttributeKey.stringKey("veadk.retrieval.outcome"));
+                            assertThat(point.getCount())
+                                    .isEqualTo("unknown".equals(outcome) ? 3 : 2);
+                        });
+    }
+
+    @Test
+    void filteredRebuildKeepsUnknownSeparateFromIndependentCache() throws Exception {
+        checkFilteredRebuild(true);
+    }
+
+    @Test
+    @SetEnvironmentVariable(key = "ADK_CAPTURE_MESSAGE_CONTENT_IN_SPANS", value = "false")
+    void filteredRebuildKeepsUnknownWithoutCapture() throws Exception {
+        checkFilteredRebuild(false);
+    }
+
+    private void checkFilteredRebuild(boolean capture) throws Exception {
+        var rejected = rejectedHit();
+        var opaque = new OpaqueHits(rejected);
+        var rebuilt = new KnowledgebaseEntry(rejected.getContent(), rejected.getMetadata());
+        var cache = new KnowledgebaseEntry("independent-cache", Map.of());
+        KnowledgeTelemetry.independent(List.of(cache), 1);
+        var first = KnowledgeTelemetry.forward(opaque, List.of(rebuilt, cache));
+        var inner = custom((q, k) -> first).search("mixed");
+        assertUnknown(spans.get(2));
+        assertThat(opaque.reads).isZero();
+        var outer =
+                custom(
+                        (q, k) -> {
+                            var retained = inner.get(q.equals("keep-unknown") ? 0 : 1);
+                            var converted =
+                                    KnowledgeTelemetry.forwardHit(
+                                            retained,
+                                            new KnowledgebaseEntry(
+                                                    retained.getContent(), retained.getMetadata()));
+                            return KnowledgeTelemetry.forward(
+                                    List.of(retained), List.of(converted));
+                        });
+        var output = outer.search("keep-unknown").get(0);
+        assertThat(output.getContent()).isEqualTo("found");
+        assertThat(output.getMetadata()).isSameAs(rejected.getMetadata());
+        assertThat(JSONUtil.toJson(output))
+                .contains("found")
+                .doesNotContain("retrievalOrigin", "unknown");
+        assertUnknown(spans.get(3));
+        assertThat(custom((q, k) -> List.of(output)).search("reuse")).containsExactly(output);
+        assertUnknown(spans.get(4));
+        assertThat(outer.search("keep-cache").get(0).getContent()).isEqualTo("independent-cache");
+        assertKnown(spans.get(5), 1);
+        assertThat(spans.get(5).getAttributes().toString().contains("independent-cache"))
+                .isEqualTo(capture);
+        assertThat(custom((q, k) -> List.of(rejected, output)).search("rejection"))
+                .containsExactly(rejected, output);
+        assertRejected(spans.get(6));
+        assertCustomDurations(3, 1, 1);
     }
 
     @Test

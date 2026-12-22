@@ -26,7 +26,6 @@ import java.security.KeyStore;
 import java.security.SecureRandom;
 import java.security.cert.Certificate;
 import java.security.cert.CertificateFactory;
-import java.util.ArrayList;
 import java.util.Base64;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -150,7 +149,7 @@ class OpensearchSdkVectorStore implements OpensearchVectorStore {
                                                                                         .k(topK))),
                                 Map.class);
 
-        List<KnowledgebaseEntry> entries = new ArrayList<>();
+        List<KnowledgebaseEntry> entries = KnowledgeTelemetry.mutableResults();
         for (Hit<Map> hit : response.hits().hits()) {
             Map<?, ?> source = hit.source();
             if (source == null || source.get("text") == null) {

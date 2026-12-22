@@ -21,9 +21,8 @@ public class KnowledgebaseEntry {
     private String content;
     private Map<String, String> metadata;
 
-    // A tool response may copy the list on another thread. Carry only the rejection
-    // category with each hit, outside user metadata and serialization.
-    transient String retrievalError;
+    // Per-hit provenance survives filtering and DTO conversion, outside user data.
+    transient volatile FailureTracker.Outcome retrievalOrigin;
 
     public KnowledgebaseEntry(String content, Map<String, String> metadata) {
         this.content = content;

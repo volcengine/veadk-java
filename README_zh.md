@@ -348,7 +348,8 @@ export MODEL_AGENT_API_KEY="<your-ark-api-key>"
 取消订阅会结束其执行上下文中仍在进行的观测，包括嵌套检索。
 创建冷查询的请求被取消时，不影响其他请求独立发起的订阅。
 遥测按取消时刻异步导出。如果阻塞的后端忽略中断，请求仍可能在取消后返回。
-已取消的订阅会在转换工具响应前丢弃迟到结果。
+已取消的订阅会在转换工具响应前丢弃迟到结果。如果取消发生时客户端 Span 仍在启动，
+它会在初始化完成后按原取消时刻结束。
 
 外层检索按实际返回的命中判定结果。即使先前请求失败，独立的缓存兜底仍可成功。
 
@@ -361,7 +362,8 @@ export MODEL_AGENT_API_KEY="<your-ark-api-key>"
 未知结果只统计耗时，不计入成功或失败。只要确认返回列表中有一条被拒绝的命中，整批就记为失败。
 仅凭前 20 条正常不能判定整批成功。遥测最多检查已知内存列表中的 20 条现有命中，不会为判断结果
 读取自定义列表的分页数据。若无法确认自定义列表或剩余命中的来源，结果记为未知。
-工具仍按原有逻辑制作不可变副本。
+同步检索返回 null 时也记为未知，异步接口仍以 `NullPointerException` 报错。
+工具制作不可变副本时保留未知状态，包括空结果。如果复制时遇到被拒命中，整批记为失败，无需再次读取。
 
 现有 API 返回空列表的已知 Viking 错误也按失败记录。响应体为空，根节点、`data` 或命中项不是对象，
 或 `result_list` 既非 null 也非数组时，记录 `VikingInvalidResponse`，返回的列表保持不变。
@@ -375,9 +377,14 @@ export MODEL_AGENT_API_KEY="<your-ark-api-key>"
 - 重排时返回 `KnowledgeTelemetry.forward(source, reordered)`，只传入实际保留的来源。
   若已知第 21 条是被拒的原始命中，可用 `KnowledgeTelemetry.forward(List.of(retainedHit), reordered)`
   传递这一信息，无需读取下一页。过滤后只传递保留项的来源，避免把已丢弃的错误传给缓存条目。
+- 过滤未知批次时，未能确认来源的条目仍应保留原批次的未知状态。若适配器从不透明列表或检查范围外
+  取到了这样的条目，先用 `KnowledgeTelemetry.forward(parent, List.of(retainedHit))` 传递来源，
+  再用 `forwardHit` 重建。已确认独立的缓存项在混入前用 `independent` 标记，单独保留时仍可记为成功。
 - 结果全部由独立缓存替换时，用已有的命中数返回
   `KnowledgeTelemetry.independent(cacheResults, knownCount)`，无需加载惰性文档。
-  无法确认来源时，直接返回列表。
+  对于较长的内存列表，可使用不可变列表，或用 `KnowledgeTelemetry.mutableResults()` 创建可变列表，
+  填充完成后再调用 `independent`。修改列表后，即使长度不变，原凭据也不再能证明尾部来源。
+  普通可变列表无法证明未检查的尾部没有被替换。
 
 Viking 保持元数据的 `Map<String, String>` 类型，
 根据 `point_id` 和原始分数补入缺失的 `id` 和 `score`，包括零分。已有元数据优先。

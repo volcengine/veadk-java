@@ -34,6 +34,11 @@ public final class KnowledgeTelemetry implements AutoCloseable {
     private final long started = System.nanoTime();
     private final AtomicBoolean ended = new AtomicBoolean();
     private final Retrieval owner;
+
+    private record Cancellation(long nanos, Instant time) {}
+
+    private boolean initialized;
+    private Cancellation pendingCancellation;
     // Only Retrieval accesses this under the execution tree lock. The original
     // owner continues to identify that lock after a client changes parents.
     Retrieval registeredWith;
@@ -93,6 +98,9 @@ public final class KnowledgeTelemetry implements AutoCloseable {
         this.query = query;
         this.topK = topK;
         context = parent;
+        // Reserve this observation before invoking any provider or onStart hook.
+        // A finishing parent can then transfer it while the provider is blocked.
+        if (owner != null && !owner.start(this)) cancel(System.nanoTime(), Instant.now());
         var telemetry = GlobalOpenTelemetry.getOrNoop();
         try {
             var meter =
@@ -134,12 +142,18 @@ public final class KnowledgeTelemetry implements AutoCloseable {
             // A trace failure leaves independent duration recording available.
         }
         attempt(() -> scope = context.makeCurrent());
-        if (owner != null && !owner.start(this)) cancel(System.nanoTime(), Instant.now());
+        Cancellation pending;
+        synchronized (this) {
+            initialized = true;
+            pending = pendingCancellation;
+            pendingCancellation = null;
+        }
+        if (pending != null) finish("CancellationException", pending.nanos(), pending.time());
     }
 
     void results(List<KnowledgebaseEntry> entries) {
         try {
-            if (ended.get() || entries == null) return;
+            if (ended.get()) return;
             boolean recording = span.isRecording();
             if (!recording && histogram == null) return;
 
@@ -181,9 +195,14 @@ public final class KnowledgeTelemetry implements AutoCloseable {
         return result;
     }
 
-    /** Preserve a hit's rejection when an adapter creates a new DTO. */
+    /** Preserve the original hit's provenance when an adapter creates a new DTO. */
     public static KnowledgebaseEntry forwardHit(Object source, KnowledgebaseEntry converted) {
         return FailureTracker.VIKING.convert(source, converted);
+    }
+
+    /** Mutable storage for SDK results whose success evidence expires on edits. */
+    public static <E> List<E> mutableResults() {
+        return new FailureTracker.MutableResults<>();
     }
 
     /** Declare a fresh independent result, e.g. a cache replacing all upstream hits. */
@@ -206,6 +225,14 @@ public final class KnowledgeTelemetry implements AutoCloseable {
     }
 
     void cancel(long endNanos, Instant endTime) {
+        synchronized (this) {
+            // Never wait for a provider or end an uninitialized span. Its worker
+            // will finish it with the original cancellation timestamp.
+            if (!initialized) {
+                pendingCancellation = new Cancellation(endNanos, endTime);
+                return;
+            }
+        }
         finish("CancellationException", endNanos, endTime);
     }
 

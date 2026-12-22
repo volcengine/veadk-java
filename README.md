@@ -381,7 +381,9 @@ context, including nested searches. Creating a cold search inside another
 request does not give that request control of independent subscriptions.
 Export runs asynchronously with the cancellation timestamp. A blocking
 backend that ignores interruption may finish later. Disposed subscriptions
-discard the late result before converting the tool response.
+discard the late result before converting the tool response. If a client span
+is still starting when cancellation occurs, it ends once initialization
+completes, using the original cancellation time.
 
 Retrieval telemetry follows the returned hits. An earlier failed request does
 not determine the outcome of an independent cache fallback.
@@ -398,7 +400,10 @@ the retrieval fail. A clean prefix of 20 hits cannot certify the rest.
 Inspection is limited to 20 already materialized hits in recognized in-memory
 lists. Telemetry never fetches a page to classify a custom list. Without
 sufficient provenance, an opaque list or an unchecked tail is unknown.
-The tool still makes its usual immutable copy.
+A synchronous null result is also unknown. The asynchronous API still rejects
+null with `NullPointerException`. Making the tool's immutable copy preserves
+uncertainty, even for an empty result. If that copy encounters a rejected hit,
+the whole result fails without a second read.
 
 Known Viking failures include requests that return an empty list. An empty
 response body, a non-object root, `data` or hit, or a non-null `result_list`
@@ -417,10 +422,19 @@ user metadata and serialized entries. Use a fresh list for each composition.
   position 21, `KnowledgeTelemetry.forward(List.of(retainedHit), reordered)`
   passes that evidence without reading the next page. After filtering, omit
   discarded sources and carry only the retained hits' provenance.
+- When filtering an unknown batch, keep its provenance on unverified hits.
+  For a hit the adapter read from an opaque list or beyond the inspected
+  prefix, use `KnowledgeTelemetry.forward(parent, List.of(retainedHit))`
+  before rebuilding it with `forwardHit`. Mark independent cache hits with
+  `independent` before mixing them in, so they can still succeed on their own.
 - For a complete independent replacement, return
   `KnowledgeTelemetry.independent(cacheResults, knownCount)` using a count
-  already available to the adapter. Lazy documents stay unread. If the
-  adapter cannot establish provenance, return the list as is.
+  already available to the adapter. Lazy documents stay unread. For large
+  in-memory results, use an immutable list or build the result with
+  `KnowledgeTelemetry.mutableResults()` and call `independent` after filling it.
+  Editing that list invalidates the evidence for its unchecked tail, even
+  if the size stays the same. An ordinary mutable list cannot prove that its
+  tail is unchanged.
 
 Viking keeps metadata as
 `Map<String, String>` and fills missing `id` and `score` from `point_id` and

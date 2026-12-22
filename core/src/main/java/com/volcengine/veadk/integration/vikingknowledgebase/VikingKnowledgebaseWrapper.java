@@ -340,7 +340,7 @@ public class VikingKnowledgebaseWrapper extends BaseServiceImpl {
                             && !resultList.isArray())) {
                 observation.failed("VikingInvalidResponse");
             }
-            List<KnowledgebaseEntry> entries = new ArrayList<>();
+            List<KnowledgebaseEntry> entries = KnowledgeTelemetry.mutableResults();
             if (resultList.isArray()) {
                 for (JsonNode result : resultList) {
                     if (!result.isObject()) observation.failed("VikingInvalidResponse");
