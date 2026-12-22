@@ -376,10 +376,12 @@ export MODEL_AGENT_API_KEY="<your-ark-api-key>"
 
 - 尽量保留原命中对象。重建条目时，在转换处调用 `KnowledgeTelemetry.forwardHit(original, rebuilt)`。
   如果需要对整批命中做一对一转换，可像 Viking 后端一样使用 `KnowledgeTelemetry.mapHits(source, mapper)`，
-  在业务读取时传递来源并生成不可变列表。
+  在业务读取时传递来源并生成不可变列表。对于非空的不透明列表，若每条转换后的命中都有独立的
+  成功凭据，整批可确认成功。被拒命中优先判定为失败。没有凭据的不透明列表仍记为未知，包括空列表。
 - 重排时返回 `KnowledgeTelemetry.forward(source, reordered)`，只传入实际保留的来源。
-  目标可使用不可变列表或 `mutableResults()`。对于不超过 64 项的内存批次，`forward` 可核对命中对象的
-  身份和出现次数，并识别通过 `forwardHit` 建立的映射。只有真实的 null 元素才能匹配原列表的 null，
+  目标可使用不可变列表或 `mutableResults()`。对于不超过 64 项的内存批次，`forward` 按对象身份或
+  仍有效的 `forwardHit` 转换链进行整体匹配，每个来源位置只能使用一次，结果与目标排列顺序无关。
+  即使是短列表，若有多余或无法匹配的命中，整批也记为未知。只有真实的 null 元素才能匹配原列表的 null，
   缺失或已失效的映射不能代替它。更大批次的重排若无现成凭据则记为未知，遥测不会为核验而遍历
   两个大列表或建立大小不受限的身份映射。
   若已知第 21 条是被拒的原始命中，可用 `KnowledgeTelemetry.forward(List.of(retainedHit), reordered)`

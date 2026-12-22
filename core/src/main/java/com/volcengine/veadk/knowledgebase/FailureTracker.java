@@ -9,10 +9,12 @@ import java.lang.ref.WeakReference;
 import java.util.AbstractList;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.BitSet;
 import java.util.Collections;
 import java.util.IdentityHashMap;
 import java.util.LinkedList;
 import java.util.List;
+import java.util.Objects;
 import java.util.RandomAccess;
 import java.util.Set;
 import java.util.concurrent.ConcurrentMap;
@@ -27,7 +29,7 @@ final class FailureTracker {
 
     // Bound both the work and the temporary identity map for explicit adapter
     // transfers. This is separate from the number of hits eligible for preview.
-    private static final int MAX_PROOF_HITS = 64;
+    private static final int MAX_PROOF_HITS = Long.SIZE;
 
     // Raw records and integration DTOs cannot carry our transient fields. The
     // value holds only provenance, never the weak identity key or a span.
@@ -143,12 +145,57 @@ final class FailureTracker {
         }
 
         @Override
+        public List<E> subList(int from, int to) {
+            return new ResultView<>(super.subList(from, to));
+        }
+
+        @Override
         protected void removeRange(int from, int to) {
             // AbstractList.clear and its sublists otherwise shift the tail per item.
             if (from == to) return;
             data.subList(from, to).clear();
             invalidate();
             modCount++;
+        }
+    }
+
+    // Retain AbstractList's bookkeeping for every ancestor and iterator. Its
+    // default view removeIf would otherwise shift the entire tail per match.
+    private static final class ResultView<E> extends ForwardingList<E> implements RandomAccess {
+        private final List<E> view;
+
+        ResultView(List<E> view) {
+            this.view = view;
+        }
+
+        @Override
+        protected List<E> delegate() {
+            return view;
+        }
+
+        @Override
+        public List<E> subList(int from, int to) {
+            return new ResultView<>(view.subList(from, to));
+        }
+
+        @Override
+        public boolean removeIf(Predicate<? super E> filter) {
+            Objects.requireNonNull(filter);
+            var removed = new BitSet();
+            int size = 0;
+            // Finish evaluating the predicate before modifying the backing list.
+            for (E hit : view) {
+                if (filter.test(hit)) removed.set(size);
+                size++;
+            }
+            int write = removed.nextSetBit(0);
+            if (write < 0) return false;
+            for (int read = write + 1; read < size; read++) {
+                if (!removed.get(read)) view.set(write++, view.get(read));
+            }
+            // One range deletion updates the root version and all parent sizes.
+            view.subList(write, size).clear();
+            return true;
         }
     }
 
@@ -191,18 +238,13 @@ final class FailureTracker {
         if (result == null) return null;
         Outcome outcome = originOf(source);
         boolean inMemory = materialized(result);
+        if (outcome.count() != null) {
+            // Never inspect a lazy destination. It keeps its own evidence, if any.
+            if (!inMemory) return result;
+            outcome = verifyReorder(source, result, outcome);
+        }
         if (inMemory && result.isEmpty() && !(result instanceof MutableResults<?>)) {
             return outcome.count() != null ? result : new MarkedEmpty<>(result, outcome);
-        }
-        // A rejected source proves failure anywhere. A clean source only certifies
-        // a complete reorder, never additional hits or an opaque destination.
-        if (outcome.count() != null && (!inMemory || outcome.count() != result.size()))
-            return result;
-        if (outcome.count() != null
-                && stable(result)
-                && (outcome.count() > KnowledgePreview.MAX_HITS
-                        || (stable(source) && batchOrigin(source) != null))) {
-            outcome = verifyReorder(source, result, outcome);
         }
         Outcome merged = bind(result, outcome);
         if (merged.unknown()) rememberHits(result, Outcome.UNKNOWN);
@@ -223,39 +265,58 @@ final class FailureTracker {
                 : null;
     }
 
-    // A size match or clean preview cannot prove a permutation of a certified batch.
+    // Each source occurrence owns one bit, including repeated references and
+    // literal nulls. Only a complete assignment can transfer success.
     private Outcome verifyReorder(List<?> source, List<?> result, Outcome success) {
         if (source == result) return success;
-        if (!stable(source)) return Outcome.UNKNOWN;
-        if (success.count() > MAX_PROOF_HITS
-                && (source.getClass() != COPIES || result.getClass() != COPIES))
-            return Outcome.UNKNOWN;
-        var remaining = new IdentityHashMap<Object, Integer>();
-        // nCopies can represent billions of occurrences with just one reference.
-        if (source.getClass() == COPIES) {
-            remaining.put(source.get(0), source.size());
-        } else {
-            for (var hit : source) remaining.merge(hit, 1, Integer::sum);
+        int size = result.size();
+        if (size != success.count()) return Outcome.UNKNOWN;
+        if (size == 0) return success;
+        if (!materialized(source)) return Outcome.UNKNOWN;
+        // Two nCopies lists with equal sizes require only one comparison.
+        if (source.getClass() == COPIES && result.getClass() == COPIES) size = 1;
+        if (size > MAX_PROOF_HITS) return Outcome.UNKNOWN;
+
+        var positions = new IdentityHashMap<Object, Long>(size);
+        for (int i = 0; i < size; i++) {
+            positions.merge(source.get(i), 1L << i, (a, b) -> a | b);
         }
-        int occurrences = result.getClass() == COPIES ? result.size() : 1;
-        for (int i = 0; i < result.size(); i += occurrences) {
+        var assigned = new long[size];
+        var visited = new boolean[size];
+        boolean complete = true;
+        for (int i = 0; i < size; i++) {
             Object hit = result.get(i);
-            // A literal null can be reordered like any other member. An absent
-            // or collected conversion link cannot stand in for a literal null.
             Outcome item = hit == null ? null : hitOrigin(hit);
+            // A later rejection takes precedence over a missing match.
             if (item != null && item.error() != null) return item;
-            Object key = hit;
-            if (!remaining.containsKey(hit)) {
-                key = convertedFrom(hit);
-                if (key == null) return Outcome.UNKNOWN;
+            if (!complete) continue;
+            long choices = positions.getOrDefault(hit, 0L);
+            // A missing or collected link is never evidence for a null member.
+            // Bound the walk even for a cyclic chain of reused DTOs.
+            Object previous = convertedFrom(hit);
+            for (int depth = 0; previous != null && depth < MAX_PROOF_HITS; depth++) {
+                choices |= positions.getOrDefault(previous, 0L);
+                previous = convertedFrom(previous);
             }
-            Integer copies = remaining.get(key);
-            if (copies == null || copies < occurrences || (item != null && item.unknown()))
-                return Outcome.UNKNOWN;
-            if (copies == occurrences) remaining.remove(key);
-            else remaining.put(key, copies - occurrences);
+            Arrays.fill(visited, false);
+            complete = (item == null || !item.unknown()) && assign(choices, assigned, visited);
         }
-        return remaining.isEmpty() ? success : Outcome.UNKNOWN;
+        return complete ? success : Outcome.UNKNOWN;
+    }
+
+    // Find an augmenting path. A hit already occupying a source slot can move
+    // to another eligible slot, so processing order cannot change the result.
+    private static boolean assign(long choices, long[] assigned, boolean[] visited) {
+        for (long bits = choices; bits != 0; bits &= bits - 1) {
+            int slot = Long.numberOfTrailingZeros(bits);
+            if (visited[slot]) continue;
+            visited[slot] = true;
+            if (assigned[slot] == 0 || assign(assigned[slot], assigned, visited)) {
+                assigned[slot] = choices;
+                return true;
+            }
+        }
+        return false;
     }
 
     private void rememberHits(List<?> list, Outcome origin) {
@@ -307,6 +368,7 @@ final class FailureTracker {
     <T> List<KnowledgebaseEntry> mapHits(
             List<T> source, Function<? super T, KnowledgebaseEntry> mapper) {
         class Mapping {
+            boolean allVerified = true;
             Outcome origin =
                     source instanceof MutableResults<?> batch && batch.origin != null
                             ? batch.origin
@@ -314,8 +376,12 @@ final class FailureTracker {
 
             KnowledgebaseEntry apply(T hit) {
                 var entry = convert(hit, mapper.apply(hit));
-                if (hit == null && entry == null) return null;
+                if (hit == null && entry == null) {
+                    allVerified = false;
+                    return null;
+                }
                 Outcome item = hitOrigin(entry);
+                if (item == null || item.count() == null) allVerified = false;
                 if (item == null) {
                     if (origin.count() == null) rememberHit(entry, Outcome.UNKNOWN);
                 } else if (item.count() == null) {
@@ -329,6 +395,10 @@ final class FailureTracker {
         if (result.isEmpty()) {
             // Stream.toList() can share an empty singleton across requests.
             result = Collections.unmodifiableList(new ArrayList<>());
+        } else if (mapping.origin.unknown() && mapping.allVerified) {
+            // Every mapped hit has its own positive evidence. An opaque source
+            // needs no second read, and an empty one supplies no such proof.
+            mapping.origin = Outcome.success(result.size());
         }
         bind(result, mapping.origin);
         return result;

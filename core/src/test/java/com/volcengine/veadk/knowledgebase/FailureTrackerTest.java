@@ -113,6 +113,184 @@ class FailureTrackerTest {
     }
 
     @Test
+    void shortForwardDoesNotUseAnExpiredLinkAsANull() {
+        for (boolean registered : List.of(false, true)) {
+            var source = Collections.singletonList((KnowledgebaseEntry) null);
+            if (registered) tracker.independent(source, 1);
+            for (List<KnowledgebaseEntry> output :
+                    List.of(
+                            new ArrayList<KnowledgebaseEntry>(),
+                            new FailureTracker.MutableResults<KnowledgebaseEntry>())) {
+                var unknown =
+                        tracker.convert(new Object(), new KnowledgebaseEntry("unknown", Map.of()));
+                unknown.convertedFrom.clear();
+                output.add(unknown);
+                assertEquals(
+                        FailureTracker.Outcome.UNKNOWN,
+                        tracker.inspect(tracker.forward(source, output), null));
+            }
+        }
+    }
+
+    @Test
+    void overlappingReorderHandlesMultipleConversionsAndRepeatedMembers() {
+        var a = new KnowledgebaseEntry("A", Map.of());
+        var b = tracker.convert(a, new KnowledgebaseEntry("B", Map.of()));
+        var c = tracker.convert(b, new KnowledgebaseEntry("C", Map.of()));
+        var d = tracker.convert(c, new KnowledgebaseEntry("D", Map.of()));
+        var source = List.of(a, a, b);
+        tracker.independent(source, 3);
+        for (var order : List.of(List.of(b, a, d), List.of(d, b, a), List.of(a, d, b))) {
+            assertEquals(
+                    FailureTracker.Outcome.success(3),
+                    tracker.inspect(tracker.forward(source, order), null));
+        }
+        assertEquals(
+                FailureTracker.Outcome.UNKNOWN,
+                tracker.inspect(tracker.forward(source, List.of(a, a, a)), null));
+        assertEquals(
+                FailureTracker.Outcome.UNKNOWN,
+                tracker.inspect(
+                        tracker.forward(
+                                source, List.of(a, b, new KnowledgebaseEntry("D", Map.of()))),
+                        null));
+        c.convertedFrom.clear();
+        assertEquals(
+                FailureTracker.Outcome.UNKNOWN,
+                tracker.inspect(tracker.forward(source, List.of(d, b, a)), null));
+    }
+
+    @Test
+    void overlappingReorderReservesTheLastSlotForTheOnlyEligibleHit() {
+        var a = new KnowledgebaseEntry("A", Map.of());
+        var b = tracker.convert(a, new KnowledgebaseEntry("B", Map.of()));
+        var source = new FailureTracker.MutableResults<KnowledgebaseEntry>();
+        source.add(a);
+        source.addAll(Collections.nCopies(62, null));
+        source.add(b);
+        tracker.independent(source, 64);
+        var result = new FailureTracker.MutableResults<KnowledgebaseEntry>();
+        result.add(b);
+        result.addAll(Collections.nCopies(62, null));
+        result.add(a);
+        assertEquals(
+                FailureTracker.Outcome.success(64),
+                tracker.inspect(tracker.forward(source, result), null));
+        result.set(62, a);
+        assertEquals(
+                FailureTracker.Outcome.UNKNOWN,
+                tracker.inspect(tracker.forward(source, result), null));
+    }
+
+    @Test
+    void overlappingReorderCannotHideALaterRejectionAfterAnUnmatchedHit() {
+        var source =
+                IntStream.range(0, 21)
+                        .mapToObj(i -> new KnowledgebaseEntry("doc-" + i, Map.of()))
+                        .toList();
+        tracker.independent(source, source.size());
+        var output = new FailureTracker.MutableResults<KnowledgebaseEntry>();
+        output.addAll(source);
+        output.set(0, new KnowledgebaseEntry("unlinked", Map.of()));
+        var raw = new Object();
+        tracker.mark(raw, "VikingBusinessError");
+        output.set(20, tracker.convert(raw, new KnowledgebaseEntry("rejected", Map.of())));
+        assertEquals("VikingBusinessError", tracker.failure(tracker.forward(source, output)));
+    }
+
+    @Test
+    void viewPredicateRemovalCompactsPrefix() {
+        checkViewRemoval(false);
+    }
+
+    @Test
+    void viewPredicateRemovalCompactsNestedRange() {
+        checkViewRemoval(true);
+    }
+
+    private void checkViewRemoval(boolean nested) {
+        var data = new FailureTracker.MutableResults<Integer>();
+        data.addAll(IntStream.range(0, 4096).boxed().toList());
+        var root = Mockito.spy(data);
+        tracker.independent(root, root.size());
+        var parent = root.subList(0, 4080);
+        var view = nested ? parent.subList(4, 4070) : parent;
+        var sibling = root.subList(4080, 4096);
+        var rootIterator = root.iterator();
+        var parentIterator = parent.iterator();
+        var viewIterator = view.iterator();
+        assertFalse(view.removeIf(i -> false));
+        assertEquals(0, rootIterator.next());
+        assertEquals(0, parentIterator.next());
+        assertEquals(nested ? 4 : 0, viewIterator.next());
+        assertEquals(FailureTracker.Outcome.success(4096), tracker.inspect(root, null));
+        var evaluated = new AtomicInteger();
+        int original = view.size();
+        assertTrue(
+                view.removeIf(
+                        i -> {
+                            evaluated.incrementAndGet();
+                            return i < 4064;
+                        }));
+        assertEquals(original, evaluated.get());
+        assertThrows(ConcurrentModificationException.class, rootIterator::next);
+        assertThrows(ConcurrentModificationException.class, parentIterator::next);
+        assertThrows(ConcurrentModificationException.class, viewIterator::next);
+        assertThrows(ConcurrentModificationException.class, sibling::size);
+        var remaining =
+                IntStream.range(0, 4096)
+                        .filter(i -> (nested && i < 4) || i >= 4064)
+                        .boxed()
+                        .toList();
+        assertEquals(remaining, root);
+        assertEquals(remaining.subList(0, remaining.size() - 16), parent);
+        assertEquals(IntStream.range(4064, nested ? 4070 : 4080).boxed().toList(), view);
+        assertEquals(FailureTracker.Outcome.UNKNOWN, tracker.inspect(root, null));
+        assertEquals(0, indexedRemovals(root));
+    }
+
+    @Test
+    void viewPredicateRemovalPreservesOrderAndFurtherEdits() {
+        var root = new FailureTracker.MutableResults<Integer>();
+        root.addAll(IntStream.range(0, 12).boxed().toList());
+        var parent = root.subList(1, 11);
+        var middle = parent.subList(1, 9);
+        var view = middle.subList(1, 7);
+        assertTrue(view.removeIf(i -> i % 2 == 0));
+        assertEquals(List.of(3, 5, 7), view);
+        assertEquals(List.of(2, 3, 5, 7, 9), middle);
+        assertEquals(List.of(1, 2, 3, 5, 7, 9, 10), parent);
+        assertEquals(List.of(0, 1, 2, 3, 5, 7, 9, 10, 11), root);
+        view.add(0, -1);
+        assertEquals(-1, root.get(3));
+        view.clear();
+        assertEquals(List.of(2, 9), middle);
+        assertEquals(List.of(1, 2, 9, 10), parent);
+        assertEquals(List.of(0, 1, 2, 9, 10, 11), root);
+    }
+
+    @Test
+    void viewPredicateRemovalDropsOnlyObsoleteRejections() {
+        var batch = new FailureTracker.MutableResults<KnowledgebaseEntry>();
+        var cache = new KnowledgebaseEntry("cache", Map.of());
+        tracker.independent(List.of(cache), 1);
+        var raw = new Object();
+        tracker.mark(raw, "VikingBusinessError");
+        var rejected = tracker.convert(raw, new KnowledgebaseEntry("rejected", Map.of()));
+        batch.addAll(List.of(cache, rejected, rejected));
+        tracker.transport(batch, "VikingBusinessError");
+        var parent = batch.subList(0, 3);
+        var child = parent.subList(1, 2);
+        assertFalse(child.removeIf(hit -> hit == cache));
+        assertEquals("VikingBusinessError", tracker.failure(batch));
+        assertTrue(child.removeIf(hit -> hit == rejected));
+        assertEquals("VikingBusinessError", tracker.failure(batch));
+        assertTrue(parent.removeIf(hit -> hit == rejected));
+        assertEquals(List.of(cache), parent);
+        assertEquals(FailureTracker.Outcome.success(1), tracker.inspect(batch, null));
+    }
+
+    @Test
     void predicateRemovalUsesBulkFiltering() {
         var data = new FailureTracker.MutableResults<Integer>();
         data.addAll(IntStream.range(0, 4096).boxed().toList());

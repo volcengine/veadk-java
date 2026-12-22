@@ -1794,6 +1794,7 @@ class KnowledgeTelemetryTest {
     private static final class OpaqueHits extends java.util.AbstractList<KnowledgebaseEntry> {
         final List<KnowledgebaseEntry> data;
         int reads;
+        int sizes;
 
         OpaqueHits(KnowledgebaseEntry... entries) {
             data = List.of(entries);
@@ -1805,6 +1806,7 @@ class KnowledgeTelemetryTest {
         }
 
         public int size() {
+            sizes++;
             return data.size();
         }
     }
@@ -2259,6 +2261,159 @@ class KnowledgeTelemetryTest {
         assertThat(spans.get(3).getAttributes().toString().contains("safe")).isEqualTo(capture);
         assertRejected(spans.get(4));
         assertCustomDurations(1, 1, 1);
+    }
+
+    @Test
+    void shortForwardUnregisteredNull() throws Exception {
+        checkShortForward(false, true);
+    }
+
+    @Test
+    @SetEnvironmentVariable(key = "ADK_CAPTURE_MESSAGE_CONTENT_IN_SPANS", value = "false")
+    void shortForwardUnregisteredNullWithoutCapture() throws Exception {
+        checkShortForward(false, false);
+    }
+
+    @Test
+    void shortForwardAdditionalHit() throws Exception {
+        checkShortForward(true, true);
+    }
+
+    @Test
+    @SetEnvironmentVariable(key = "ADK_CAPTURE_MESSAGE_CONTENT_IN_SPANS", value = "false")
+    void shortForwardAdditionalHitWithoutCapture() throws Exception {
+        checkShortForward(true, false);
+    }
+
+    private void checkShortForward(boolean extra, boolean capture) throws Exception {
+        var rejected = rejectedHit();
+        var cache = KnowledgeTelemetry.independentHit(new KnowledgebaseEntry("cache", Map.of()));
+        var source =
+                extra
+                        ? KnowledgeTelemetry.independent(List.of(cache), 1)
+                        : Collections.<KnowledgebaseEntry>singletonList(null);
+        for (boolean tracked : List.of(false, true)) {
+            for (boolean immutable : List.of(false, true)) {
+                // Every assertion starts with a fresh DTO, without inherited evidence.
+                List<KnowledgebaseEntry> target =
+                        tracked ? KnowledgeTelemetry.mutableResults() : new java.util.ArrayList<>();
+                var foreign = new KnowledgebaseEntry("found", Map.of("id", "foreign"));
+                if (extra) target.add(cache);
+                target.add(foreign);
+                var destination = immutable ? target.stream().toList() : target;
+                var result = KnowledgeTelemetry.forward(source, destination);
+                assertThat(custom((q, k) -> result).search("private-query")).isSameAs(destination);
+                assertThat(result.get(result.size() - 1)).isSameAs(foreign);
+            }
+        }
+        var mixed =
+                KnowledgeTelemetry.forward(
+                        source, List.of(new KnowledgebaseEntry("unknown", Map.of()), rejected));
+        assertThat(custom((q, k) -> mixed).search("rejection")).isSameAs(mixed);
+        var actualNull =
+                KnowledgeTelemetry.forward(
+                        Collections.singletonList(null),
+                        Collections.<KnowledgebaseEntry>singletonList(null));
+        assertThat(custom((q, k) -> actualNull).search("actual-null")).isSameAs(actualNull);
+        var verified = KnowledgeTelemetry.forward(List.of(cache), List.of(cache));
+        assertThat(custom((q, k) -> verified).search("cache-query")).containsExactly(cache);
+        for (var span : spans.subList(2, 6)) assertUnknown(span);
+        assertRejected(spans.get(6));
+        assertKnown(spans.get(7), 1);
+        assertKnown(spans.get(8), 1);
+        assertThat(spans.get(8).getAttributes().toString().contains("cache-query"))
+                .isEqualTo(capture);
+        assertCustomDurations(4, 1, 2);
+    }
+
+    @Test
+    void overlappingReorderDirectFirst() throws Exception {
+        checkOverlappingReorder(false);
+    }
+
+    @Test
+    void overlappingReorderConvertedFirst() throws Exception {
+        checkOverlappingReorder(true);
+    }
+
+    private void checkOverlappingReorder(boolean convertedFirst) throws Exception {
+        var a = KnowledgeTelemetry.independentHit(new KnowledgebaseEntry("A", Map.of()));
+        var b = KnowledgeTelemetry.forwardHit(a, new KnowledgebaseEntry("B", Map.of()));
+        var c = KnowledgeTelemetry.forwardHit(b, new KnowledgebaseEntry("C", Map.of()));
+        var rest = successfulBatch().subList(0, 19);
+        var source = KnowledgeTelemetry.<KnowledgebaseEntry>mutableResults();
+        source.add(a);
+        source.add(b);
+        source.addAll(rest);
+        KnowledgeTelemetry.independent(source, source.size());
+        var target = KnowledgeTelemetry.<KnowledgebaseEntry>mutableResults();
+        target.addAll(convertedFirst ? List.of(c, b) : List.of(b, c));
+        target.addAll(rest);
+        var result = KnowledgeTelemetry.forward(source, target);
+        assertThat(custom((q, k) -> result).search("permutation")).isSameAs(target);
+        assertKnown(spans.get(0), 21);
+        assertCustomDurations(0, 0, 1);
+    }
+
+    @Test
+    void mappedOpaqueIndependentHitsProveTheResult() throws Exception {
+        checkMappedIndependent(true);
+    }
+
+    @Test
+    @SetEnvironmentVariable(key = "ADK_CAPTURE_MESSAGE_CONTENT_IN_SPANS", value = "false")
+    void mappedOpaqueIndependentHitsWithoutCapture() throws Exception {
+        checkMappedIndependent(false);
+    }
+
+    private void checkMappedIndependent(boolean capture) throws Exception {
+        var entries =
+                java.util.stream.IntStream.range(0, 70)
+                        .mapToObj(
+                                i ->
+                                        KnowledgeTelemetry.independentHit(
+                                                new KnowledgebaseEntry("verified-" + i, Map.of())))
+                        .toArray(KnowledgebaseEntry[]::new);
+        var span = mapOpaque(entries);
+        assertKnown(span, entries.length);
+        var attrs = span.getAttributes().toString();
+        assertThat(attrs.contains("mapped-query")).isEqualTo(capture);
+        assertThat(attrs.contains("verified-19")).isEqualTo(capture);
+        assertThat(attrs).doesNotContain("verified-20");
+        assertCustomDurations(0, 0, 1);
+    }
+
+    @Test
+    void mappedOpaqueUnverifiedRejectedAndEmptyRemainDistinct() throws Exception {
+        var rejected = rejectedHit();
+        var known = KnowledgeTelemetry.independentHit(new KnowledgebaseEntry("cached", Map.of()));
+        var foreign = new KnowledgebaseEntry("found", Map.of());
+        assertUnknown(mapOpaque(known, foreign));
+        assertRejected(mapOpaque(foreign, known, rejected));
+        assertUnknown(mapOpaque());
+        assertCustomDurations(2, 1, 0);
+    }
+
+    private SpanData mapOpaque(KnowledgebaseEntry... hits) throws Exception {
+        var baseline = new OpaqueHits(hits);
+        var expected = baseline.stream().map(KnowledgebaseEntry::getContent).toList();
+        var source = new OpaqueHits(hits);
+        var calls = new AtomicInteger();
+        var result =
+                KnowledgeTelemetry.mapHits(
+                        source,
+                        hit -> {
+                            calls.incrementAndGet();
+                            return new KnowledgebaseEntry(hit.getContent(), hit.getMetadata());
+                        });
+        assertThat(custom((q, k) -> result).search("mapped-query")).isSameAs(result);
+        assertThat(result)
+                .extracting(KnowledgebaseEntry::getContent)
+                .containsExactlyElementsOf(expected);
+        assertThat(calls.get()).isEqualTo(hits.length);
+        assertThat(source.reads).isEqualTo(hits.length);
+        assertThat(source.sizes).isEqualTo(baseline.sizes);
+        return spans.get(spans.size() - 1);
     }
 
     @Test

@@ -423,11 +423,16 @@ user metadata and serialized entries. Use a fresh list for each composition.
   For a one-to-one conversion of an entire list, use
   `KnowledgeTelemetry.mapHits(source, mapper)`. It builds an immutable list
   and carries provenance during the business read, as the Viking backend does.
+  A nonempty opaque list can be confirmed successful when every mapped hit
+  has independent evidence of success. A rejected hit takes precedence.
+  An opaque list with no evidence stays unknown, including when it is empty.
 - For a reorder, return `KnowledgeTelemetry.forward(source, reordered)`.
   Use an immutable destination or `mutableResults()`. For batches of up to
-  64 in-memory hits, `forward` can verify identities and occurrence counts,
-  including conversions linked by `forwardHit`. Only a literal null matches a
-  null member. A missing or expired link cannot match it. Larger reorders
+  64 in-memory hits, `forward` matches each output to a distinct source
+  occurrence by identity or a live chain of `forwardHit` conversions.
+  The order of the outputs does not affect the match. Extra or unmatched
+  hits leave the batch unknown, even in a short list. Only a literal null
+  matches a null member. A missing or expired link cannot match it. Larger reorders
   without existing proof are unknown. Telemetry does not scan both lists
   or build an unbounded identity map to verify them.
   Pass only sources actually retained. If a known rejected hit survives at
