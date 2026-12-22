@@ -369,7 +369,7 @@ public class VikingKnowledgebaseWrapper extends BaseServiceImpl {
                     if (score.isNumber() && Double.isFinite(score.doubleValue())) {
                         entryMetadata.putIfAbsent("score", score.asText());
                     }
-                    entries.add(new KnowledgebaseEntry(content, entryMetadata));
+                    entries.add(observation.hit(new KnowledgebaseEntry(content, entryMetadata)));
                 }
             }
             observation.response(resultList);
@@ -420,22 +420,20 @@ public class VikingKnowledgebaseWrapper extends BaseServiceImpl {
         private final int statusCode;
         private final String body;
         private final byte[] rawBody;
+        private final Charset charset;
 
         VikingHttpResponse(int statusCode, String body) {
-            this(statusCode, body, null);
+            this.statusCode = statusCode;
+            this.body = body;
+            this.rawBody = null;
+            this.charset = StandardCharsets.UTF_8;
         }
 
         private VikingHttpResponse(int statusCode, byte[] data, Charset charset) {
-            this(
-                    statusCode,
-                    data == null ? "" : new String(data, charset),
-                    StandardCharsets.UTF_8.equals(charset) ? data : null);
-        }
-
-        private VikingHttpResponse(int statusCode, String body, byte[] rawBody) {
             this.statusCode = statusCode;
-            this.body = body;
-            this.rawBody = rawBody;
+            this.body = data == null ? "" : new String(data, charset);
+            this.rawBody = data;
+            this.charset = charset;
         }
 
         boolean isSuccess() {
@@ -459,9 +457,9 @@ public class VikingKnowledgebaseWrapper extends BaseServiceImpl {
             // A literal U+FFFD is a valid ID character. Only an ID whose decoded value
             // changes with the decoder's replacement character contains malformed bytes.
             String alternate =
-                    StandardCharsets.UTF_8
-                            .newDecoder()
+                    charset.newDecoder()
                             .onMalformedInput(CodingErrorAction.REPLACE)
+                            .onUnmappableCharacter(CodingErrorAction.REPLACE)
                             .replaceWith("\uFFFC")
                             .decode(ByteBuffer.wrap(rawBody))
                             .toString();
@@ -490,7 +488,7 @@ public class VikingKnowledgebaseWrapper extends BaseServiceImpl {
                 throws IOException, InterruptedException {
             var response = httpClient.send(request, BodyHandlers.ofByteArray());
             // Keep the declared charset behavior of BodyHandlers.ofString() while retaining
-            // the original UTF-8 bytes for point ID validation.
+            // the original bytes for point ID validation with the same decoder.
             Charset charset;
             try {
                 charset =

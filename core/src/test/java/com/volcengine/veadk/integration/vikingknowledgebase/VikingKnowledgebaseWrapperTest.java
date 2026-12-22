@@ -238,15 +238,7 @@ class VikingKnowledgebaseWrapperTest {
             assertEquals("bad\uFFFD", hits.get(2).getContent());
             assertEquals("p\uFFFD", hits.get(3).getMetadata().get("id"));
             assertEquals("existing", hits.get(4).getMetadata().get("id"));
-            var preview =
-                    JSONUtil.parseJson(
-                                    ((ReadableSpan) span.get())
-                                            .toSpanData()
-                                            .getAttributes()
-                                            .get(
-                                                    AttributeKey.stringKey(
-                                                            "veadk.knowledge.viking.response")))
-                            .path("result_list");
+            var preview = clientPreview(span);
             assertEquals(5, preview.size());
             assertFalse(preview.get(0).has("point_id"));
             assertFalse(preview.get(1).has("point_id"));
@@ -259,18 +251,71 @@ class VikingKnowledgebaseWrapperTest {
     }
 
     @Test
+    @ClearEnvironmentVariable(key = "ADK_CAPTURE_MESSAGE_CONTENT_IN_SPANS")
+    void asciiTransportSkipsOnlyCorruptPointIds() throws Exception {
+        byte[] body =
+                """
+                {"data":{"result_list":[
+                {"point_id":"p!","content":"first"},
+                {"point_id":"p?","content":"second"},
+                {"point_id":"p\\uFFFD","content":"escaped"},
+                {"point_id":"p!","content":"original","doc_info":{"doc_meta":"[{\\"field_name\\":\\"id\\",\\"field_value\\":\\"existing\\"}]"}}
+                ]}}
+                """
+                        .getBytes(StandardCharsets.US_ASCII);
+        for (int i = 0; i < body.length; i++) {
+            if (body[i] == '!') body[i] = (byte) 0xff;
+            if (body[i] == '?') body[i] = (byte) 0xfe;
+        }
+        var span = new AtomicReference<Span>();
+        GlobalOpenTelemetry.resetForTest();
+        try (var sdk = OpenTelemetrySdk.builder().buildAndRegisterGlobal()) {
+            var wrapper = apiKeyTransport(body, span, "application/json; charset=US-ASCII");
+            var hits = wrapper.searchKnowledge("fixture", "q", 4, null, true, 3);
+            assertEquals(
+                    List.of("first", "second", "escaped", "original"),
+                    hits.stream().map(KnowledgebaseEntry::getContent).toList());
+            assertFalse(hits.get(0).getMetadata().containsKey("id"));
+            assertFalse(hits.get(1).getMetadata().containsKey("id"));
+            assertEquals("p\uFFFD", hits.get(2).getMetadata().get("id"));
+            assertEquals("existing", hits.get(3).getMetadata().get("id"));
+            var preview = clientPreview(span);
+            assertEquals(4, preview.size());
+            assertFalse(preview.get(0).has("point_id"));
+            assertFalse(preview.get(1).has("point_id"));
+            assertEquals("p\uFFFD", preview.get(2).path("point_id").textValue());
+            assertFalse(preview.get(3).has("point_id"));
+        } finally {
+            GlobalOpenTelemetry.resetForTest();
+        }
+    }
+
+    private com.fasterxml.jackson.databind.JsonNode clientPreview(AtomicReference<Span> span)
+            throws IOException {
+        var key = AttributeKey.stringKey("veadk.knowledge.viking.response");
+        return JSONUtil.parseJson(((ReadableSpan) span.get()).toSpanData().getAttributes().get(key))
+                .path("result_list");
+    }
+
+    @Test
+    @ClearEnvironmentVariable(key = "ADK_CAPTURE_MESSAGE_CONTENT_IN_SPANS")
     void apiKeySearchStillHonorsDeclaredResponseCharset() throws Exception {
         byte[] body =
                 """
                 {"data":{"result_list":[{"content":"café","point_id":"résumé"}]}}
                 """
                         .getBytes(StandardCharsets.ISO_8859_1);
-        var wrapper =
-                apiKeyTransport(
-                        body, new AtomicReference<>(), "application/json; charset=ISO-8859-1");
-        var hit = wrapper.searchKnowledge("fixture", "q", 1, null, true, 3).get(0);
-        assertEquals("café", hit.getContent());
-        assertEquals("résumé", hit.getMetadata().get("id"));
+        var span = new AtomicReference<Span>();
+        GlobalOpenTelemetry.resetForTest();
+        try (var sdk = OpenTelemetrySdk.builder().buildAndRegisterGlobal()) {
+            var wrapper = apiKeyTransport(body, span, "application/json; charset=ISO-8859-1");
+            var hit = wrapper.searchKnowledge("fixture", "q", 1, null, true, 3).get(0);
+            assertEquals("café", hit.getContent());
+            assertEquals("résumé", hit.getMetadata().get("id"));
+            assertEquals("résumé", clientPreview(span).get(0).path("point_id").textValue());
+        } finally {
+            GlobalOpenTelemetry.resetForTest();
+        }
     }
 
     // Feed bytes through the JDK body handler chosen by the real API key transport.

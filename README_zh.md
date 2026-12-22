@@ -350,16 +350,39 @@ export MODEL_AGENT_API_KEY="<your-ark-api-key>"
 遥测按取消时刻异步导出。如果阻塞的后端忽略中断，请求仍可能在取消后返回。
 已取消的订阅会在转换工具响应前丢弃迟到结果。
 
-成功时记录 `veadk.retrieval.result_count`，包括零命中。失败时记录 `error.type`，省略命中数和预览。
+外层检索按实际返回的命中判定结果。即使先前请求失败，独立的缓存兜底仍可成功。
+
+| 结果 | 检索 Span | 耗时直方图 |
+| --- | --- | --- |
+| 确认成功 | 记录 `veadk.retrieval.result_count`（包括零）及允许采集的预览 | 无错误或未知标签 |
+| 确认失败 | 状态为 ERROR，记录 `error.type`，省略命中数和预览 | `error.type` |
+| 未知 | 状态为 UNSET，记录 `veadk.retrieval.outcome=unknown`，省略错误、命中数和预览 | `veadk.retrieval.outcome=unknown` |
+
+未知结果只统计耗时，不计入成功或失败。只要确认返回列表中有一条被拒绝的命中，整批就记为失败。
+仅凭前 20 条正常不能判定整批成功。遥测最多检查已知内存列表中的 20 条现有命中，不会为判断结果
+读取自定义列表的分页数据。若无法确认自定义列表或剩余命中的来源，结果记为未知。
+工具仍按原有逻辑制作不可变副本。
+
 现有 API 返回空列表的已知 Viking 错误也按失败记录。响应体为空，根节点、`data` 或命中项不是对象，
 或 `result_list` 既非 null 也非数组时，记录 `VikingInvalidResponse`，返回的列表保持不变。
-包装器只复制列表、仍返回被拒绝的命中对象时，外层检索仍按失败记录。
-跨线程转发时，预览范围内的原始命中对象会保留拒绝状态，标记不会写入序列化结果或元数据。
-如果所有命中都换成了新的缓存条目，外层检索可以记为成功。
+
+### 自定义检索适配器
+
+构造结果时使用 `com.volcengine.veadk.knowledgebase.KnowledgeTelemetry` 传递来源。
+来源按对象身份跨线程保留，不写入用户元数据或序列化结果。每次组合结果时请使用新列表。
+
+- 尽量保留原命中对象。重建条目时，在转换处调用 `KnowledgeTelemetry.forwardHit(original, rebuilt)`。
+- 重排时返回 `KnowledgeTelemetry.forward(source, reordered)`，只传入实际保留的来源。
+  若已知第 21 条是被拒的原始命中，可用 `KnowledgeTelemetry.forward(List.of(retainedHit), reordered)`
+  传递这一信息，无需读取下一页。过滤后只传递保留项的来源，避免把已丢弃的错误传给缓存条目。
+- 结果全部由独立缓存替换时，用已有的命中数返回
+  `KnowledgeTelemetry.independent(cacheResults, knownCount)`，无需加载惰性文档。
+  无法确认来源时，直接返回列表。
 
 Viking 保持元数据的 `Map<String, String>` 类型，
 根据 `point_id` 和原始分数补入缺失的 `id` 和 `score`，包括零分。已有元数据优先。
-使用 API Key 或 AK/SK 时，若 `point_id` 含非法 UTF-8 字节，则不补入该 ID。合法编码的替换字符（U+FFFD）会保留。
+使用 API Key 或 AK/SK 时，若 `point_id` 在解码时发生替换，则不补入该 ID，也不在预览中记录它。
+API Key 响应按声明的字符集解码。合法编码或经 JSON 转义的替换字符（U+FFFD）会保留。
 可解析为有效数字的分数在文档预览中以数值表示。
 
 ### 正文与隐私

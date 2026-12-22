@@ -120,6 +120,13 @@ final class Retrieval implements AutoCloseable {
                     enclosing.children.push(child);
                 }
             }
+            // A bare Viking client has no child Retrieval of its own. Hand its
+            // cancellation registration to the same ancestor, leaving its Scope
+            // on the worker that installed it.
+            for (KnowledgeTelemetry observation : active) {
+                observation.registeredWith = enclosing;
+                if (enclosing != null) enclosing.active.push(observation);
+            }
             enclosing = null;
             active.clear();
             children.clear();
@@ -129,15 +136,21 @@ final class Retrieval implements AutoCloseable {
     boolean start(KnowledgeTelemetry observation) {
         synchronized (treeLock) {
             // A context captured before normal completion can be reused independently.
-            if (state == State.ACTIVE) active.push(observation);
+            if (state == State.ACTIVE) {
+                active.push(observation);
+                observation.registeredWith = this;
+            }
             return state != State.CANCELLED;
         }
     }
 
     boolean end(KnowledgeTelemetry observation) {
         synchronized (treeLock) {
-            active.remove(observation);
-            return state != State.CANCELLED;
+            Retrieval current = observation.registeredWith;
+            if (current == null) return true;
+            current.active.remove(observation);
+            observation.registeredWith = null;
+            return current.state != State.CANCELLED;
         }
     }
 

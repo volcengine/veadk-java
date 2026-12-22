@@ -18,7 +18,7 @@ class FailureTrackerTest {
         var rejected = new Hit("same content");
         var fallback = new Hit("same content");
         var results = new ArrayList<>(List.of(rejected));
-        tracker.mark(results, "VikingBusinessError");
+        tracker.mark(rejected, "VikingBusinessError");
 
         var copy = ImmutableList.copyOf(results);
         assertEquals("VikingBusinessError", tracker.failure(copy));

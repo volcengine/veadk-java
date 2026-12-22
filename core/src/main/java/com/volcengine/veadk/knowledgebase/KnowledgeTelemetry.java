@@ -18,10 +18,12 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 
 /** Internal observation shared by the retrieval facade and Viking transport. */
 public final class KnowledgeTelemetry implements AutoCloseable {
     private static final String SCOPE = "veadk.knowledgebase";
+    private static final String OUTCOME = "veadk.retrieval.outcome";
     private static final String CLIENT = "knowledge_search_knowledge";
     private static final List<Double> RETRIEVAL_BUCKETS =
             List.of(0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0);
@@ -32,6 +34,9 @@ public final class KnowledgeTelemetry implements AutoCloseable {
     private final long started = System.nanoTime();
     private final AtomicBoolean ended = new AtomicBoolean();
     private final Retrieval owner;
+    // Only Retrieval accesses this under the execution tree lock. The original
+    // owner continues to identify that lock after a client changes parents.
+    Retrieval registeredWith;
     private final Attributes labels;
     private final String query;
     private final int topK;
@@ -39,7 +44,8 @@ public final class KnowledgeTelemetry implements AutoCloseable {
     private Scope scope = Scope.noop();
     private Context context;
     private DoubleHistogram histogram;
-    private String error;
+    private final AtomicReference<String> error = new AtomicReference<>();
+    private boolean unknown;
     private Long resultCount;
     private List<KnowledgebaseEntry> entries;
     private JsonNode hits;
@@ -139,36 +145,60 @@ public final class KnowledgeTelemetry implements AutoCloseable {
 
             List<KnowledgebaseEntry> preview =
                     recording && KnowledgePreview.enabled() ? new ArrayList<>() : null;
-            String failure = FailureTracker.VIKING.failure(entries, preview);
-            if (failure != null) {
-                failed(failure);
+            var outcome = FailureTracker.VIKING.inspect(entries, preview);
+            if (outcome.error() != null) {
+                failed(outcome.error());
+            } else if (outcome.unknown()) {
+                unknown = true;
             } else if (recording) {
-                resultCount = (long) entries.size();
-                this.entries = preview;
+                resultCount = outcome.count();
+                // A certified lazy result can supply its count without fetching any documents.
+                if (preview != null && (!preview.isEmpty() || resultCount == 0))
+                    this.entries = preview;
             }
         } catch (RuntimeException ignored) {
             // Inspection must not fail a search or export an unverified lazy result.
+            unknown = true;
         }
     }
 
     public void failed(String type) {
-        if (error == null) error = type;
+        error.compareAndSet(null, type);
     }
 
     public void response(JsonNode hits) {
         this.hits = hits;
     }
 
+    /** Bind an already parsed hit to this response without retaining its span. */
+    public <T> T hit(T entry) {
+        FailureTracker.VIKING.track(entry, error);
+        return entry;
+    }
+
     public <T> List<T> outcome(List<T> result) {
-        if (error != null) FailureTracker.VIKING.mark(result, error);
+        FailureTracker.VIKING.transport(result, error.get());
         return result;
     }
 
-    /** Transfer a known failure only through the backend's conversion of that result. */
+    /** Preserve a hit's rejection when an adapter creates a new DTO. */
+    public static KnowledgebaseEntry forwardHit(Object source, KnowledgebaseEntry converted) {
+        return FailureTracker.VIKING.convert(source, converted);
+    }
+
+    /** Declare a fresh independent result, e.g. a cache replacing all upstream hits. */
+    public static <T extends List<KnowledgebaseEntry>> T independent(T result, int count) {
+        FailureTracker.VIKING.independent(result, count);
+        return result;
+    }
+
+    /**
+     * Transfer provenance when returning all the source hits in a new list or order.
+     * After filtering, pass only the retained sources. Use a fresh list per composition.
+     */
     public static <T> List<T> forward(List<?> source, List<T> converted) {
         try {
-            var error = FailureTracker.VIKING.failure(source);
-            if (error != null) return FailureTracker.VIKING.forward(converted, error);
+            return FailureTracker.VIKING.forward(source, converted);
         } catch (RuntimeException ignored) {
             // Instrumentation must not turn inspection of a lazy list into a business error.
         }
@@ -182,7 +212,7 @@ public final class KnowledgeTelemetry implements AutoCloseable {
     @Override
     public void close() {
         try {
-            if (owner == null || owner.end(this)) finish(error, System.nanoTime(), null);
+            if (owner == null || owner.end(this)) finish(error.get(), System.nanoTime(), null);
         } finally {
             attempt(scope::close);
         }
@@ -195,6 +225,8 @@ public final class KnowledgeTelemetry implements AutoCloseable {
             if (failure != null) {
                 attempt(() -> span.setAttribute("error.type", failure));
                 attempt(() -> span.setStatus(StatusCode.ERROR));
+            } else if (unknown) {
+                attempt(() -> span.setAttribute(OUTCOME, "unknown"));
             } else {
                 attempt(
                         () -> {
@@ -208,15 +240,14 @@ public final class KnowledgeTelemetry implements AutoCloseable {
             }
             if (histogram != null) {
                 attempt(
-                        () ->
-                                histogram.record(
-                                        seconds,
-                                        failure == null
-                                                ? labels
-                                                : labels.toBuilder()
-                                                        .put("error.type", failure)
-                                                        .build(),
-                                        context));
+                        () -> {
+                            Attributes attributes = labels;
+                            if (failure != null)
+                                attributes = labels.toBuilder().put("error.type", failure).build();
+                            else if (unknown)
+                                attributes = labels.toBuilder().put(OUTCOME, "unknown").build();
+                            histogram.record(seconds, attributes, context);
+                        });
             }
         } finally {
             if (endTime == null) attempt(span::end);

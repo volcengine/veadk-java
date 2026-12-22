@@ -383,22 +383,51 @@ Export runs asynchronously with the cancellation timestamp. A blocking
 backend that ignores interruption may finish later. Disposed subscriptions
 discard the late result before converting the tool response.
 
-Success records `veadk.retrieval.result_count`, including zero. Failures record
-`error.type` and omit the count and previews. This includes known Viking errors
-for which the existing API returns an empty list. An empty response body,
-a non-object root, a non-object `data` or hit, or a non-null `result_list`
-of the wrong type records `VikingInvalidResponse` without changing the
-returned list. When a wrapper forwards rejected hits, copying the list does
-not turn the retrieval into a success. Rejected hits in the preview retain
-their status across worker threads as long as the original entry objects
-are preserved. The marker stays out of serialized results and metadata.
-Replacing all hits with new cache entries can produce a successful retrieval.
+Retrieval telemetry follows the returned hits. An earlier failed request does
+not determine the outcome of an independent cache fallback.
+
+| Outcome | Retrieval span | Duration histogram |
+| --- | --- | --- |
+| Confirmed success | `veadk.retrieval.result_count`, including zero, and eligible previews | No error or unknown label |
+| Confirmed failure | ERROR and `error.type`, no count or previews | `error.type` |
+| Unknown | UNSET and `veadk.retrieval.outcome=unknown`, no error, count or previews | `veadk.retrieval.outcome=unknown` |
+
+Count unknown results only for latency. Exclude them from both successes and
+failures. One confirmed rejected hit anywhere in the returned batch makes
+the retrieval fail. A clean prefix of 20 hits cannot certify the rest.
+Inspection is limited to 20 already materialized hits in recognized in-memory
+lists. Telemetry never fetches a page to classify a custom list. Without
+sufficient provenance, an opaque list or an unchecked tail is unknown.
+The tool still makes its usual immutable copy.
+
+Known Viking failures include requests that return an empty list. An empty
+response body, a non-object root, `data` or hit, or a non-null `result_list`
+of the wrong type records `VikingInvalidResponse` without changing the result.
+
+### Custom retrieval adapters
+
+Use `com.volcengine.veadk.knowledgebase.KnowledgeTelemetry` while building the
+result. Provenance follows object identity across threads and stays out of
+user metadata and serialized entries. Use a fresh list for each composition.
+
+- Preserve the original hit objects when possible. When rebuilding an entry,
+  use `KnowledgeTelemetry.forwardHit(original, rebuilt)` during conversion.
+- For a reorder, return `KnowledgeTelemetry.forward(source, reordered)`.
+  Pass only sources actually retained. If a known rejected hit survives at
+  position 21, `KnowledgeTelemetry.forward(List.of(retainedHit), reordered)`
+  passes that evidence without reading the next page. After filtering, omit
+  discarded sources and carry only the retained hits' provenance.
+- For a complete independent replacement, return
+  `KnowledgeTelemetry.independent(cacheResults, knownCount)` using a count
+  already available to the adapter. Lazy documents stay unread. If the
+  adapter cannot establish provenance, return the list as is.
 
 Viking keeps metadata as
 `Map<String, String>` and fills missing `id` and `score` from `point_id` and
 the original score, including zero. Existing metadata wins. Both API key and
-AK/SK requests skip invalid UTF-8 point IDs and preserve a literal
-replacement character (U+FFFD) encoded in valid UTF-8. A valid numeric
+AK/SK requests omit point IDs corrupted during decoding from the new metadata
+and preview fields. API key requests honor the response charset. A valid
+literal or JSON-escaped replacement character (U+FFFD) is preserved. A numeric
 score is represented as a number in the document preview.
 
 ### Content and privacy
@@ -407,7 +436,7 @@ Both layers follow ADK's message capture setting. With tracing enabled,
 successful searches include query and result previews by default. Set
 `ADK_CAPTURE_MESSAGE_CONTENT_IN_SPANS=false` before starting the JVM to
 disable previews and ADK tool and model message capture. Duration metrics
-and successful result counts remain available. When capture is enabled,
+and confirmed success counts remain available. When capture is enabled,
 ADK may record returned documents in tool and model spans even when
 knowledge spans omit previews after a Viking error.
 

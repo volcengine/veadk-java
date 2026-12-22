@@ -91,7 +91,9 @@ public class VikingKnowledgebaseBackend implements BaseKnowledgebaseBackend {
         // result its own identity to distinguish a failed request from a successful empty fallback.
         List<KnowledgebaseEntry> entries =
                 hits.isEmpty()
-                        ? java.util.Collections.unmodifiableList(new java.util.ArrayList<>())
+                        ? KnowledgeTelemetry.independent(
+                                java.util.Collections.unmodifiableList(new java.util.ArrayList<>()),
+                                0)
                         : hits.stream()
                                 .map(VikingKnowledgebaseBackend::toKnowledgebaseEntry)
                                 .toList();
@@ -119,7 +121,8 @@ public class VikingKnowledgebaseBackend implements BaseKnowledgebaseBackend {
     private static KnowledgebaseEntry toKnowledgebaseEntry(
             com.volcengine.veadk.integration.vikingknowledgebase.KnowledgebaseEntry entry) {
         Map<String, String> metadata = entry.getMetadata() == null ? Map.of() : entry.getMetadata();
-        return new KnowledgebaseEntry(entry.getContent(), metadata);
+        return KnowledgeTelemetry.forwardHit(
+                entry, new KnowledgebaseEntry(entry.getContent(), metadata));
     }
 
     private static String validateCollectionName(String collectionName) {

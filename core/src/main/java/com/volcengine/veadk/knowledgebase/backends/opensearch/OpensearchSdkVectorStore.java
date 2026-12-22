@@ -15,6 +15,7 @@
  */
 package com.volcengine.veadk.knowledgebase.backends.opensearch;
 
+import com.volcengine.veadk.knowledgebase.KnowledgeTelemetry;
 import com.volcengine.veadk.knowledgebase.KnowledgebaseEntry;
 import dev.langchain4j.data.embedding.Embedding;
 import java.io.IOException;
@@ -162,7 +163,7 @@ class OpensearchSdkVectorStore implements OpensearchVectorStore {
             }
             entries.add(new KnowledgebaseEntry(String.valueOf(source.get("text")), metadata));
         }
-        return entries;
+        return KnowledgeTelemetry.independent(entries, entries.size());
     }
 
     @Override
