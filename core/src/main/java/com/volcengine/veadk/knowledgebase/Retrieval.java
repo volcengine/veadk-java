@@ -94,11 +94,15 @@ final class Retrieval implements AutoCloseable {
                 if (disposed.getAsBoolean()) return null;
                 // Include the tool's immutable copy in the operation and forward the list
                 // actually returned to its caller, even when it is an empty failure.
+                // Guava may reuse even a first-time backend list by identity.
+                // Check for an earlier tool registration before conversion.
+                boolean reusedSnapshot = FailureTracker.VIKING.isToolSnapshot(entries);
                 T result = convert.apply(entries);
                 observation.results(
                         result instanceof SearchKnowledgebaseResponse response
                                 ? response.getKnowledgebaseEntries()
-                                : entries);
+                                : entries,
+                        reusedSnapshot);
                 return result;
             } catch (IOException | RuntimeException | Error ex) {
                 observation.failed(ex.getClass().getSimpleName());

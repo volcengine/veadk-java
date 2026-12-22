@@ -5,12 +5,14 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
+import com.google.common.collect.ImmutableList;
 import com.google.common.util.concurrent.Uninterruptibles;
 import com.volcengine.model.response.RawResponse;
 import com.volcengine.veadk.integration.vikingknowledgebase.VikingKnowledgebaseWrapper;
 import com.volcengine.veadk.knowledgebase.KnowledgeBase;
 import com.volcengine.veadk.knowledgebase.KnowledgeTelemetry;
 import com.volcengine.veadk.knowledgebase.KnowledgebaseEntry;
+import com.volcengine.veadk.knowledgebase.ToolSnapshotFixture;
 import com.volcengine.veadk.knowledgebase.backends.BaseKnowledgebaseBackend;
 import com.volcengine.veadk.knowledgebase.backends.opensearch.OpensearchResultsFixture;
 import com.volcengine.veadk.trace.exporter.AttributeRewritingSpanExporter;
@@ -33,6 +35,7 @@ import io.opentelemetry.sdk.metrics.InstrumentType;
 import io.opentelemetry.sdk.metrics.SdkMeterProvider;
 import io.opentelemetry.sdk.metrics.View;
 import io.opentelemetry.sdk.metrics.data.AggregationTemporality;
+import io.opentelemetry.sdk.metrics.data.HistogramPointData;
 import io.opentelemetry.sdk.metrics.data.MetricData;
 import io.opentelemetry.sdk.metrics.export.CollectionRegistration;
 import io.opentelemetry.sdk.metrics.export.MetricReader;
@@ -3000,6 +3003,10 @@ class KnowledgeTelemetryTest {
         assertThat(spans.get(0)).isSameAs(original);
         assertThat(original.getAttributes()).isEqualTo(attributes);
         assertToolCopySuccess(original, "original", capture);
+        assertToolDurations(sample, elapsed, current);
+    }
+
+    private void assertToolDurations(HistogramPointData sample, long elapsed, SpanData current) {
         assertThat(sample.getCount()).isOne();
         assertThat(Math.round(sample.getSum() * 1e9)).isEqualTo(elapsed);
         long currentElapsed = current.getEndEpochNanos() - current.getStartEpochNanos();
@@ -3021,6 +3028,188 @@ class KnowledgeTelemetryTest {
         var docs = attrs.get(AttributeKey.stringKey("gen_ai.retrieval.documents"));
         if (capture) assertThat(docs).contains("found", "match").doesNotContain("untouched");
         else assertThat(docs).isNull();
+    }
+
+    @Test
+    void toolSnapshotChecksBeyondThePreview() {
+        checkToolSnapshots(true, false);
+    }
+
+    @Test
+    @SetEnvironmentVariable(key = "ADK_CAPTURE_MESSAGE_CONTENT_IN_SPANS", value = "false")
+    void toolSnapshotChecksBeyondThePreviewWithoutCapture() {
+        checkToolSnapshots(false, false);
+    }
+
+    @Test
+    void toolSnapshotRetainsOriginalRegistrationAfterSecondToolCall() {
+        checkToolSnapshots(true, true);
+    }
+
+    @Test
+    @SetEnvironmentVariable(key = "ADK_CAPTURE_MESSAGE_CONTENT_IN_SPANS", value = "false")
+    void toolSnapshotRetainsOriginalRegistrationAfterSecondToolCallWithoutCapture() {
+        checkToolSnapshots(false, true);
+    }
+
+    @Test
+    void toolSnapshotCanShareIdentityWithAFreshCertifiedGuavaSource() throws Exception {
+        var copy =
+                java.util.stream.IntStream.rangeClosed(1, 65)
+                        .mapToObj(i -> new KnowledgebaseEntry("doc-" + i, Map.of()))
+                        .collect(ImmutableList.toImmutableList());
+        KnowledgeTelemetry.independent(copy, 65);
+        var backend = custom((q, k) -> copy);
+        assertThat(backend.search("fresh")).isSameAs(copy);
+        assertThat(backend.searchKnowledgebase("original").blockingGet().getKnowledgebaseEntries())
+                .isSameAs(copy);
+        var saved = ToolSnapshotFixture.savedSuccess(copy);
+        assertKnown(spans.get(0), 65);
+        assertSnapshotSuccess(spans.get(1), "original", 65, true);
+
+        var tail = copy.get(64);
+        KnowledgeTelemetry.forward(new OpaqueHits(tail), List.of(tail));
+        assertThat(backend.search("direct")).isSameAs(copy);
+        assertThat(backend.searchKnowledgebase("tool").blockingGet().getKnowledgebaseEntries())
+                .isSameAs(copy);
+        assertUnknown(spans.get(2));
+        assertUnknown(spans.get(3));
+        assertThat(ToolSnapshotFixture.savedSuccess(copy)).isSameAs(saved);
+        assertCustomDurations(2, 0, 2);
+    }
+
+    @Test
+    void toolSnapshotKeepsExplicitBatchRejectionBeyondTheProofLimit() throws Exception {
+        var retained = rejectedHit();
+        var hits = new KnowledgebaseEntry[65];
+        java.util.Arrays.setAll(hits, i -> new KnowledgebaseEntry("doc-" + i, Map.of()));
+        hits[64] = retained;
+        var source = KnowledgeTelemetry.forward(List.of(retained), new OpaqueHits(hits));
+        var copy =
+                custom((q, k) -> source)
+                        .searchKnowledgebase("original")
+                        .blockingGet()
+                        .getKnowledgebaseEntries();
+        assertThat(copy.get(64)).isSameAs(retained);
+        var backend = custom((q, k) -> copy);
+        assertThat(backend.search("direct")).isSameAs(copy);
+        assertThat(backend.searchKnowledgebase("tool").blockingGet().getKnowledgebaseEntries())
+                .isSameAs(copy);
+        assertThat(spans.subList(2, 5)).allSatisfy(KnowledgeTelemetryTest::assertRejected);
+        assertCustomDurations(0, 3, 0);
+    }
+
+    private void checkToolSnapshots(boolean capture, boolean tool) {
+        var checks = new java.util.ArrayList<Executable>();
+        for (int position : List.of(1, 20, 21, 64, 65)) {
+            for (var evidence : HitEvidence.values()) {
+                int size = position == 1 ? 1 : Math.max(21, position);
+                checks.add(
+                        () ->
+                                assertAll(
+                                        "size=" + size + ", position=" + position + ", " + evidence,
+                                        () ->
+                                                checkToolSnapshot(
+                                                        size, position, evidence, capture, tool)));
+            }
+        }
+        checks.add(() -> checkToolSnapshot(21, 1, HitEvidence.UNKNOWN, capture, tool));
+        // Even an unverified tail cannot mask a rejection in the checked prefix.
+        checks.add(() -> checkToolSnapshot(65, 64, HitEvidence.REJECTED, capture, tool));
+        assertAll(checks);
+    }
+
+    private void checkToolSnapshot(
+            int size, int position, HitEvidence evidence, boolean capture, boolean tool)
+            throws Exception {
+        install(Sampler.alwaysOn(), true);
+        spans.clear();
+        var metadata = Map.of("user", "untouched");
+        var hits = new KnowledgebaseEntry[size];
+        for (int i = 0; i < size; i++) hits[i] = new KnowledgebaseEntry("doc-" + (i + 1), metadata);
+        var hit = hits[position - 1];
+        var source = new OpaqueHits(hits);
+        KnowledgeTelemetry.independent(source, size);
+        assertThat(source.reads).isZero();
+        assertThat(source.sizes).isZero();
+        var first = custom((q, k) -> source).searchKnowledgebase("original").blockingGet();
+        var copy = first.getKnowledgebaseEntries();
+        var saved = ToolSnapshotFixture.savedSuccess(copy);
+        assertThat(source.reads).isEqualTo(size);
+        int sizes = source.sizes;
+        assertThat(copy).hasSize(size);
+        assertThat(copy.get(position - 1)).isSameAs(hit);
+        var serialized = JSONUtil.toJson(first);
+        assertThat(spans).hasSize(1);
+        var original = spans.get(0);
+        var attributes = original.getAttributes();
+        assertSnapshotSuccess(original, "original", size, capture);
+        assertCustomDurations(0, 0, 1);
+        var sample = metric(RETRIEVAL_DURATION).getHistogramData().getPoints().iterator().next();
+        long elapsed = original.getEndEpochNanos() - original.getStartEpochNanos();
+        assertThat(Math.round(sample.getSum() * 1e9)).isEqualTo(elapsed);
+
+        var opaque = new OpaqueHits(hit);
+        if (evidence == HitEvidence.INDEPENDENT) KnowledgeTelemetry.independentHit(hit);
+        if (evidence != HitEvidence.UNCHANGED) KnowledgeTelemetry.forward(opaque, List.of(hit));
+        if (evidence == HitEvidence.REJECTED) KnowledgeTelemetry.forwardHit(rejectedHit(), hit);
+        assertThat(ToolSnapshotFixture.savedSuccess(copy)).isSameAs(saved);
+        var backend = custom((q, k) -> copy);
+        int next = spans.size();
+        // The second tool call must finish copying before we read the registration again.
+        var actual =
+                tool
+                        ? backend.searchKnowledgebase("reuse")
+                                .blockingGet()
+                                .getKnowledgebaseEntries()
+                        : backend.search("reuse");
+        assertThat(actual).isSameAs(copy);
+        assertThat(first.getKnowledgebaseEntries()).isSameAs(copy);
+        for (int i = 0; i < size; i++) assertThat(actual.get(i)).isSameAs(hits[i]);
+        assertThat(hit.getMetadata()).isSameAs(metadata);
+        assertThat(JSONUtil.toJson(first)).isEqualTo(serialized);
+        assertThat(source.reads).isEqualTo(size);
+        assertThat(source.sizes).isEqualTo(sizes);
+        assertThat(opaque.reads).isZero();
+        assertThat(opaque.sizes).isZero();
+        assertThat(spans).hasSize(next + 1);
+        assertThat(spans.get(0)).isSameAs(original);
+        assertThat(original.getAttributes()).isEqualTo(attributes);
+        assertSnapshotSuccess(original, "original", size, capture);
+        var current = spans.get(next);
+        assertThat(current.getSpanId()).isNotEqualTo(original.getSpanId());
+        assertAll(
+                () -> assertThat(ToolSnapshotFixture.savedSuccess(copy)).isSameAs(saved),
+                () -> {
+                    if (evidence == HitEvidence.REJECTED && position <= 64) {
+                        assertRejected(current);
+                        assertCustomDurations(0, 1, 1);
+                    } else if (size > 64 || evidence == HitEvidence.UNKNOWN) {
+                        // Only the old batch count covers an unchecked tail.
+                        assertUnknown(current);
+                        assertCustomDurations(1, 0, 1);
+                    } else {
+                        assertSnapshotSuccess(current, "reuse", size, capture);
+                        assertCustomDurations(0, 0, 2);
+                    }
+                },
+                () -> assertToolDurations(sample, elapsed, current));
+    }
+
+    private static void assertSnapshotSuccess(
+            SpanData span, String query, int size, boolean capture) {
+        assertKnown(span, size);
+        var attrs = span.getAttributes();
+        assertThat(attrs.get(AttributeKey.stringKey("gen_ai.retrieval.query.text")))
+                .isEqualTo(capture ? query : null);
+        var docs = attrs.get(AttributeKey.stringKey("gen_ai.retrieval.documents"));
+        if (capture) {
+            var preview =
+                    java.util.stream.IntStream.rangeClosed(1, Math.min(20, size))
+                            .mapToObj(i -> Map.of("content", "doc-" + i))
+                            .toList();
+            assertThat(docs).isEqualTo(JSONUtil.toJson(preview));
+        } else assertThat(docs).isNull();
     }
 
     @Test

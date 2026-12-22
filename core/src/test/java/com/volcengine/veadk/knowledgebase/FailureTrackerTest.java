@@ -239,19 +239,16 @@ class FailureTrackerTest {
 
         // inspect() combines the two kinds of evidence. Read the saved batch
         // separately to check that classifying a later use never overwrites it.
-        var batchOrigin = FailureTracker.class.getDeclaredMethod("batchOrigin", List.class);
-        batchOrigin.setAccessible(true);
-        var original = batchOrigin.invoke(tracker, copy);
-        assertEquals(FailureTracker.Outcome.success(1), original);
+        var original = ToolSnapshotFixture.savedSuccess(tracker, copy);
 
         tracker.forward(Collections.unmodifiableList(List.of(hit)), root.subList(0, 1));
         assertEquals(FailureTracker.Outcome.UNKNOWN, hit.retrievalOrigin);
         assertEquals(FailureTracker.Outcome.UNKNOWN, tracker.inspect(copy, null));
-        assertSame(original, batchOrigin.invoke(tracker, copy));
+        assertSame(original, ToolSnapshotFixture.savedSuccess(tracker, copy));
 
         tracker.convert(rejectedEntry(), hit);
         assertEquals("VikingBusinessError", tracker.failure(copy));
-        assertSame(original, batchOrigin.invoke(tracker, copy));
+        assertSame(original, ToolSnapshotFixture.savedSuccess(tracker, copy));
     }
 
     @Test

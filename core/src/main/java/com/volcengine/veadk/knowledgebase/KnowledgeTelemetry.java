@@ -156,7 +156,7 @@ public final class KnowledgeTelemetry implements AutoCloseable {
         if (pending != null) finish("CancellationException", pending.nanos(), pending.time());
     }
 
-    void results(List<KnowledgebaseEntry> entries) {
+    void results(List<KnowledgebaseEntry> entries, boolean reusedSnapshot) {
         try {
             if (ended.get()) return;
             boolean recording = span.isRecording();
@@ -164,7 +164,7 @@ public final class KnowledgeTelemetry implements AutoCloseable {
 
             List<KnowledgebaseEntry> preview =
                     recording && KnowledgePreview.enabled() ? new ArrayList<>() : null;
-            var outcome = FailureTracker.VIKING.inspect(entries, preview);
+            var outcome = FailureTracker.VIKING.inspect(entries, preview, reusedSnapshot);
             if (outcome.error() != null) {
                 failed(outcome.error());
             } else if (outcome.unknown()) {

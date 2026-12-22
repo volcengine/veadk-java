@@ -39,7 +39,17 @@ final class FailureTracker {
 
     // Provenance belongs to the exact returned list, never to the last Viking call.
     // In particular, a rejected batch does not taint the cache entries mixed into it.
-    private final ConcurrentMap<List<?>, Outcome> sources = new MapMaker().weakKeys().makeMap();
+    private record Registration(Outcome origin, boolean snapshot) {
+        Registration merge(Registration other) {
+            // A tool copy can share an existing identity. It adds no new
+            // source and must preserve the original outcome object.
+            if (other.snapshot) return snapshot ? this : new Registration(origin, true);
+            return new Registration(origin.merge(other.origin), snapshot);
+        }
+    }
+
+    private final ConcurrentMap<List<?>, Registration> sources =
+            new MapMaker().weakKeys().makeMap();
 
     record Outcome(String error, boolean unknown, Long count) {
         static final Outcome UNKNOWN = new Outcome(null, true, null);
@@ -285,7 +295,9 @@ final class FailureTracker {
 
     private Outcome batchOrigin(List<?> list) {
         Tracked batch = registration(list);
-        return batch != null ? batch.origin() : sources.get(list);
+        if (batch != null) return batch.origin();
+        var saved = sources.get(list);
+        return saved == null ? null : saved.origin();
     }
 
     private void bind(List<?> list, Outcome origin) {
@@ -294,7 +306,7 @@ final class FailureTracker {
             Outcome previous = batch.origin();
             batch.setOrigin(previous == null ? origin : previous.merge(origin));
         } else {
-            sources.merge(list, origin, Outcome::merge);
+            sources.merge(list, new Registration(origin, false), Registration::merge);
         }
     }
 
@@ -442,7 +454,7 @@ final class FailureTracker {
         Outcome origin = count < 0 ? Outcome.UNKNOWN : Outcome.success(count);
         Tracked batch = registration(result);
         if (batch != null) batch.setOrigin(origin);
-        else sources.put(result, origin);
+        else sources.put(result, new Registration(origin, false));
         rememberHits(result, count < 0 ? Outcome.UNKNOWN : Outcome.VERIFIED_HIT, MAX_PROOF_HITS);
     }
 
@@ -536,7 +548,16 @@ final class FailureTracker {
         else track(identity, new AtomicReference<>(error));
     }
 
+    boolean isToolSnapshot(List<?> entries) {
+        if (!(entries instanceof ImmutableList<?>)) return false;
+        var saved = sources.get(entries);
+        return saved != null && saved.snapshot();
+    }
+
     <E> ImmutableList<E> toolCopy(List<E> source) {
+        // Guava can return a previous nonempty tool result by identity. Leave
+        // its registration alone and check the shared hits once in results().
+        if (isToolSnapshot(source) && !source.isEmpty()) return ImmutableList.copyOf(source);
         // Classify the original list before it becomes a short, apparently clean
         // snapshot. In particular, an opaque list has no explicit map entry.
         Outcome origin = originOf(source);
@@ -567,7 +588,7 @@ final class FailureTracker {
                     (ImmutableList<E>) (ImmutableList<?>) Lists.charactersOf("");
             copy = distinct;
         }
-        sources.put(copy, origin);
+        sources.merge(copy, new Registration(origin, true), Registration::merge);
         return copy;
     }
 
@@ -576,6 +597,10 @@ final class FailureTracker {
     }
 
     <E> Outcome inspect(List<E> result, List<E> preview) {
+        return inspect(result, preview, isToolSnapshot(result));
+    }
+
+    <E> Outcome inspect(List<E> result, List<E> preview, boolean reusedSnapshot) {
         if (result == null) return Outcome.UNKNOWN;
         Outcome origin = batchOrigin(result);
         if (origin != null && origin.error() != null) return origin;
@@ -598,7 +623,11 @@ final class FailureTracker {
         boolean needsProof =
                 origin == null
                         && (view || result instanceof MutableResults<?> batch && batch.edited);
-        int limit = view ? MAX_PROOF_HITS : KnowledgePreview.MAX_HITS;
+        // A saved count proves membership, not the current provenance of
+        // shared DTOs. A fresh copy still has this call's source evidence.
+        boolean immutableBatch = origin != null && result instanceof ImmutableList<?>;
+        int limit = view || immutableBatch ? MAX_PROOF_HITS : KnowledgePreview.MAX_HITS;
+        if (reusedSnapshot && size > limit) unknown = true;
         for (int i = 0; i < Math.min(size, limit); i++) {
             E hit = result.get(i);
             // A valid batch can certify a literal null. When rechecking members,

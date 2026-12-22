@@ -411,8 +411,17 @@ the whole result fails without a second read.
 The tool's immutable list fixes membership and order. It shares the original
 `KnowledgebaseEntry` objects with the backend result. Later evidence about a
 shared hit leaves the saved batch record, finished spans and exported metrics
-unchanged. A **new retrieval** that returns the same list uses the saved batch
-record and the latest provenance of the hits it checks.
+unchanged. Both `search` and `searchKnowledgebase` check the latest provenance
+of up to 64 in-memory hits when a **new retrieval** returns that list. Guava
+can reuse the same list on a second tool call. Its original batch record still
+belongs to the first call.
+
+The preview still contains at most 20 hits. A change to hit 21 can therefore
+suppress the query, preview and count even though that hit never appears in
+the preview. Beyond 64 hits, a previous count alone cannot certify the tail.
+Reusing such a snapshot yields an unknown outcome unless a rejection is
+confirmed. When building a fresh result, carry any known rejection from a
+retained hit beyond that limit with `forward`, as described below.
 
 For example, a tool call can succeed with one hit. If an adapter later uses
 `KnowledgeTelemetry.forward` to pass an opaque source to a full view of the
