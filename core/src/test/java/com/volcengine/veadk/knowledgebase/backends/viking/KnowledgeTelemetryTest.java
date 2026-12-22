@@ -23,6 +23,7 @@ import io.opentelemetry.api.trace.StatusCode;
 import io.opentelemetry.context.Context;
 import io.opentelemetry.context.ContextKey;
 import io.opentelemetry.sdk.OpenTelemetrySdk;
+import io.opentelemetry.sdk.common.Clock;
 import io.opentelemetry.sdk.common.CompletableResultCode;
 import io.opentelemetry.sdk.metrics.ExemplarFilter;
 import io.opentelemetry.sdk.metrics.InstrumentSelector;
@@ -66,6 +67,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junitpioneer.jupiter.ClearEnvironmentVariable;
 import org.junitpioneer.jupiter.SetEnvironmentVariable;
+import org.mockito.Mockito;
 
 @ClearEnvironmentVariable(key = "ADK_CAPTURE_MESSAGE_CONTENT_IN_SPANS")
 class KnowledgeTelemetryTest {
@@ -1623,6 +1625,7 @@ class KnowledgeTelemetryTest {
         var failed = viking(() -> ok(HIT.replace("\"code\":0", "\"code\":42")));
         var rejected = failed.search("inner").get(0);
         var cache = new KnowledgebaseEntry("safe", Map.of("user", "original"));
+        KnowledgeTelemetry.independent(List.of(cache), 1);
         var mixed = new java.util.ArrayList<>(Collections.nCopies(20, cache));
         mixed.add(rejected);
         var rebuilt =
@@ -1967,6 +1970,348 @@ class KnowledgeTelemetryTest {
         assertThat(spans.get(5).getAttributes().toString().contains("accepted")).isEqualTo(capture);
         assertThat(spans.get(6).getAttributes().toString().contains("cache-20")).isEqualTo(capture);
         assertCustomDurations(2, 1, 2);
+    }
+
+    private static long itemReads(List<?> spy) {
+        return Mockito.mockingDetails(spy).getInvocations().stream()
+                .filter(i -> "get".equals(i.getMethod().getName()))
+                .count();
+    }
+
+    private void installOffsetClock(long offsetSeconds) {
+        cleanup();
+        var clock =
+                new Clock() {
+                    public long now() {
+                        return Clock.getDefault().now() + TimeUnit.SECONDS.toNanos(offsetSeconds);
+                    }
+
+                    public long nanoTime() {
+                        return System.nanoTime();
+                    }
+                };
+        sdk =
+                OpenTelemetrySdk.builder()
+                        .setTracerProvider(
+                                SdkTracerProvider.builder()
+                                        .setClock(clock)
+                                        .addSpanProcessor(SimpleSpanProcessor.create(exporter()))
+                                        .build())
+                        .setMeterProvider(
+                                SdkMeterProvider.builder().registerMetricReader(reader).build())
+                        .buildAndRegisterGlobal();
+    }
+
+    @Test
+    void offsetClockBehindDuringSuccess() throws Exception {
+        installOffsetClock(-300);
+        assertThat(viking(() -> ok(HIT)).search("question")).hasSize(1);
+        assertTiming(null);
+    }
+
+    @Test
+    void offsetClockAheadDuringFailure() {
+        installOffsetClock(300);
+        var failure = new IllegalStateException("offline");
+        viking(
+                        () -> {
+                            throw failure;
+                        })
+                .searchAsync("question")
+                .test()
+                .assertError(failure);
+        assertTiming("IllegalStateException");
+    }
+
+    @Test
+    void offsetClockDuringCancellation() throws Exception {
+        installOffsetClock(300);
+        var entered = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var ended = new CountDownLatch(2);
+        var worker = Executors.newSingleThreadExecutor();
+        onExport = ended::countDown;
+        try {
+            var pending =
+                    viking(
+                                    () -> {
+                                        entered.countDown();
+                                        Uninterruptibles.awaitUninterruptibly(release);
+                                        return ok(HIT);
+                                    })
+                            .searchAsync("cancel")
+                            .subscribeOn(Schedulers.from(worker))
+                            .test();
+            assertThat(entered.await(5, TimeUnit.SECONDS)).isTrue();
+            pending.dispose();
+            assertThat(ended.await(5, TimeUnit.SECONDS)).isTrue();
+            assertTiming("CancellationException");
+            assertThat(spans.get(0).getEndEpochNanos()).isEqualTo(spans.get(1).getEndEpochNanos());
+            release.countDown();
+            worker.submit(() -> {}).get(5, TimeUnit.SECONDS);
+            assertThat(spans).hasSize(2);
+            pending.assertNoValues().assertNoErrors();
+        } finally {
+            release.countDown();
+            worker.shutdownNow();
+            worker.awaitTermination(5, TimeUnit.SECONDS);
+        }
+    }
+
+    private void assertTiming(String error) {
+        assertThat(spans).hasSize(2);
+        var client =
+                spans.stream().filter(s -> CLIENT.equals(s.getName())).findFirst().orElseThrow();
+        var retrieval =
+                spans.stream()
+                        .filter(s -> "retrieval".equals(s.getName()))
+                        .findFirst()
+                        .orElseThrow();
+        assertThat(client.getParentSpanId()).isEqualTo(retrieval.getSpanId());
+        assertThat(client.getTraceId()).isEqualTo(retrieval.getTraceId());
+        for (var span : spans) {
+            var name = span == client ? CLIENT_DURATION : RETRIEVAL_DURATION;
+            duration(name, 1, error);
+            var point = metric(name).getHistogramData().getPoints().iterator().next();
+            long elapsed = span.getEndEpochNanos() - span.getStartEpochNanos();
+            assertThat(elapsed)
+                    .as("span nanos, histogram seconds %s", point.getSum())
+                    .isNotNegative();
+            if ("CancellationException".equals(error))
+                assertThat(Math.abs(elapsed / 1e9 - point.getSum())).isLessThan(0.01);
+            else assertThat(elapsed).isEqualTo(Math.round(point.getSum() * 1e9));
+            assertThat(span.getStatus().getStatusCode())
+                    .isEqualTo(error == null ? StatusCode.UNSET : StatusCode.ERROR);
+            if (error != null)
+                assertThat(span.getAttributes().toString()).doesNotContain("found", "question");
+        }
+    }
+
+    @Test
+    void largeBatchCustomTransfersBoundBothSides() throws Exception {
+        checkLargeCustomTransfers();
+        assertUnknown(spans.get(0));
+        assertCustomDurations(1, 0, 0);
+    }
+
+    private void checkLargeCustomTransfers() throws Exception {
+        int size = 2048;
+        var source = KnowledgeTelemetry.<KnowledgebaseEntry>mutableResults();
+        for (int i = 0; i < size; i++) source.add(new KnowledgebaseEntry("doc-" + i, Map.of()));
+        var target = KnowledgeTelemetry.<KnowledgebaseEntry>mutableResults();
+        target.addAll(source);
+        Collections.reverse(target);
+        var original = Mockito.spy(source);
+        var reordered = Mockito.spy(target);
+        KnowledgeTelemetry.independent(original, size);
+        long registration = itemReads(original);
+        Mockito.clearInvocations(original);
+        var forwarded = KnowledgeTelemetry.forward(original, reordered);
+        var kb = custom((q, k) -> forwarded);
+        assertThat(kb.search("reordered")).isSameAs(reordered);
+        long sourceReads = itemReads(original);
+        long targetReads = itemReads(reordered);
+        assertThat(Math.max(registration, Math.max(sourceReads, targetReads)))
+                .as("registration %s, source %s, target %s", registration, sourceReads, targetReads)
+                .isLessThanOrEqualTo(64);
+        assertThat(reordered.get(0).getContent()).isEqualTo("doc-2047");
+        assertThat(reordered.get(size - 1)).isSameAs(source.get(0));
+    }
+
+    private static String vikingBatchBody(int size) {
+        String hits =
+                java.util.stream.IntStream.range(0, size)
+                        .mapToObj(i -> "{\"content\":\"viking-" + i + "\"}")
+                        .collect(java.util.stream.Collectors.joining(","));
+        return "{\"code\":0,\"data\":{\"result_list\":[" + hits + "]}}";
+    }
+
+    @Test
+    void largeBatchSdkTailKeepsIndividualEvidence() throws Exception {
+        int size = 128;
+        String body = vikingBatchBody(size);
+        var accepted = viking(() -> ok(body)).search("accepted");
+        var rejected =
+                viking(() -> ok(body.replace("\"code\":0", "\"code\":42"))).search("rejected");
+        var cache = OpensearchResultsFixture.search(size);
+        assertKnown(spans.get(1), size);
+        assertRejected(spans.get(3));
+        for (var batch : List.of(accepted, rejected, cache)) {
+            var tail = batch.get(size - 1);
+            selectRawTail(tail, tail.getContent());
+        }
+        assertKnown(spans.get(4), 1);
+        assertRejected(spans.get(5));
+        assertKnown(spans.get(6), 1);
+        assertCustomDurations(0, 1, 2);
+    }
+
+    @Test
+    void largeBatchSdkWithoutProvider() throws Exception {
+        cleanup();
+        checkLargeSdkBatches();
+        checkLargeCustomTransfers();
+        assertThat(spans).isEmpty();
+    }
+
+    @Test
+    void largeBatchSdkWithOnlyMetrics() throws Exception {
+        cleanup();
+        sdk =
+                OpenTelemetrySdk.builder()
+                        .setMeterProvider(
+                                SdkMeterProvider.builder().registerMetricReader(reader).build())
+                        .buildAndRegisterGlobal();
+        checkLargeSdkBatches();
+        checkLargeCustomTransfers();
+        assertThat(spans).isEmpty();
+        duration(CLIENT_DURATION, 1, null);
+        assertCustomDurations(1, 0, 1);
+    }
+
+    @Test
+    @SetEnvironmentVariable(key = "ADK_CAPTURE_MESSAGE_CONTENT_IN_SPANS", value = "false")
+    void largeBatchSdkWithCaptureDisabled() throws Exception {
+        checkLargeSdkBatches();
+        checkLargeCustomTransfers();
+        assertKnown(spans.get(1), 2048);
+        assertKnown(spans.get(2), 2048);
+        assertUnknown(spans.get(3));
+        assertThat(spans)
+                .allSatisfy(
+                        s ->
+                                assertThat(s.getAttributes().toString())
+                                        .doesNotContain(
+                                                "gen_ai.retrieval.documents",
+                                                "gen_ai.retrieval.query.text"));
+    }
+
+    private void checkLargeSdkBatches() throws Exception {
+        int size = 2048;
+        var raw = Mockito.spy(KnowledgeTelemetry.<Object>mutableResults());
+        var openSearch = Mockito.spy(KnowledgeTelemetry.<KnowledgebaseEntry>mutableResults());
+        var body = vikingBatchBody(size);
+        var service = viking(() -> ok(body));
+        try (var telemetry =
+                Mockito.mockStatic(KnowledgeTelemetry.class, Mockito.CALLS_REAL_METHODS)) {
+            telemetry.when(KnowledgeTelemetry::mutableResults).thenReturn(raw, openSearch);
+            var converted = service.search("viking");
+            assertThat(converted).hasSize(size);
+            assertThat(converted.get(size - 1).getContent()).isEqualTo("viking-2047");
+            var actual = custom((q, k) -> OpensearchResultsFixture.search(size)).search("open");
+            assertThat(actual).isSameAs(openSearch);
+            assertThat(raw).hasSize(size);
+            assertThat(openSearch).hasSize(size);
+            long rawReads = itemReads(raw);
+            long openReads = itemReads(openSearch);
+            assertThat(openReads)
+                    .as(
+                            "Viking reads %s including %s conversions, OpenSearch reads %s",
+                            rawReads, size, openReads)
+                    .isLessThanOrEqualTo(84);
+            assertThat(rawReads).isEqualTo(size);
+            assertThat(openSearch.get(0)).isNotSameAs(openSearch.get(size - 1));
+        }
+    }
+
+    @Test
+    void prefixAliasDoesNotProveASelectedConversion() throws Exception {
+        checkPrefixAlias(true);
+    }
+
+    @Test
+    @SetEnvironmentVariable(key = "ADK_CAPTURE_MESSAGE_CONTENT_IN_SPANS", value = "false")
+    void prefixAliasWithoutCapture() throws Exception {
+        checkPrefixAlias(false);
+    }
+
+    private void checkPrefixAlias(boolean capture) throws Exception {
+        var rejected = rejectedHit();
+        var original = new KnowledgebaseEntry(rejected.getContent(), rejected.getMetadata());
+        var cache =
+                KnowledgeTelemetry.independent(List.of(new KnowledgebaseEntry("safe", Map.of())), 1)
+                        .get(0);
+        for (var hit : List.of(original, cache, rejected)) {
+            var parent = KnowledgeTelemetry.<KnowledgebaseEntry>mutableResults();
+            parent.add(hit);
+            parent.addAll(Collections.nCopies(19, cache));
+            var derived =
+                    KnowledgeTelemetry.forwardHit(
+                            hit, new KnowledgebaseEntry(hit.getContent(), hit.getMetadata()));
+            parent.add(derived);
+            // Use a plain, unregistered materialized parent. Only the adapter selects the tail.
+            var batch = capture ? new java.util.ArrayList<>(parent) : Mockito.spy(parent);
+            var retained = batch.get(20);
+            var selected = KnowledgeTelemetry.forward(batch, List.of(retained));
+            assertThat(selected.get(0)).isSameAs(derived);
+            var copy =
+                    KnowledgeTelemetry.forwardHit(
+                            selected.get(0),
+                            new KnowledgebaseEntry(derived.getContent(), derived.getMetadata()));
+            var result = custom((q, k) -> List.of(copy)).search("selected-query");
+            assertThat(result).containsExactly(copy);
+            if (!capture) Mockito.verify(batch, Mockito.times(1)).get(20);
+            assertThat(copy.getContent()).isEqualTo(hit.getContent());
+            assertThat(copy.getMetadata()).isSameAs(hit.getMetadata());
+        }
+        assertUnknown(spans.get(2));
+        assertKnown(spans.get(3), 1);
+        assertThat(spans.get(3).getAttributes().toString().contains("safe")).isEqualTo(capture);
+        assertRejected(spans.get(4));
+        assertCustomDurations(1, 1, 1);
+    }
+
+    @Test
+    void nullMemberCannotCertifyForeignMutableHit() throws Exception {
+        checkNullReorder(true, true);
+    }
+
+    @Test
+    void nullMemberCannotCertifyForeignImmutableHit() throws Exception {
+        checkNullReorder(false, true);
+    }
+
+    @Test
+    void nullMemberReordersPreserveRepeatedNullsInMutableResult() throws Exception {
+        checkNullReorder(true, false);
+    }
+
+    @Test
+    void nullMemberReordersPreserveRepeatedNullsInImmutableResult() throws Exception {
+        checkNullReorder(false, false);
+    }
+
+    private void checkNullReorder(boolean mutable, boolean foreign) throws Exception {
+        var source = KnowledgeTelemetry.<KnowledgebaseEntry>mutableResults();
+        source.addAll(successfulBatch().subList(0, 20));
+        source.add(null);
+        if (!foreign) source.add(null);
+        KnowledgeTelemetry.independent(source, source.size());
+        var target = KnowledgeTelemetry.<KnowledgebaseEntry>mutableResults();
+        target.addAll(source);
+        Collections.reverse(target);
+        if (foreign) target.set(0, new KnowledgebaseEntry("foreign-body", Map.of()));
+        var destination = mutable ? target : target.stream().toList();
+        var result = KnowledgeTelemetry.forward(source, destination);
+        var kb = custom((q, k) -> result);
+        assertThat(kb.search("sync")).isSameAs(destination);
+        assertThat(kb.searchAsync("async").blockingGet()).isSameAs(destination);
+        assertThat(result).containsExactlyElementsOf(target);
+        for (var span : spans) {
+            if (foreign) assertUnknown(span);
+            else assertKnown(span, 22);
+        }
+        if (foreign) {
+            assertThat(result.get(0).getContent()).isEqualTo("foreign-body");
+            assertCustomDurations(2, 0, 0);
+        } else {
+            assertThat(result.get(0)).isNull();
+            assertThat(result.get(1)).isNull();
+            assertCustomDurations(0, 0, 2);
+            kb.searchKnowledgebase("tool").test().assertError(NullPointerException.class);
+            assertThat(spans.get(2).getAttributes().get(AttributeKey.stringKey("error.type")))
+                    .isEqualTo("NullPointerException");
+        }
     }
 
     @Test

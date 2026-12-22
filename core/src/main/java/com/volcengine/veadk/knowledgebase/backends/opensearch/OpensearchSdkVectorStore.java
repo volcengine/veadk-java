@@ -160,7 +160,9 @@ class OpensearchSdkVectorStore implements OpensearchVectorStore {
                 metadata = new LinkedHashMap<>(metadata);
                 metadata.put("score", String.valueOf(hit.score()));
             }
-            entries.add(new KnowledgebaseEntry(String.valueOf(source.get("text")), metadata));
+            entries.add(
+                    KnowledgeTelemetry.independentHit(
+                            new KnowledgebaseEntry(String.valueOf(source.get("text")), metadata)));
         }
         return KnowledgeTelemetry.independent(entries, entries.size());
     }

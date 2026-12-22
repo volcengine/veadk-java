@@ -382,7 +382,9 @@ request does not give that request control of independent subscriptions.
 Export runs asynchronously with the cancellation timestamp. A blocking
 backend that ignores interruption may finish later. Disposed subscriptions
 discard the late result before converting the tool response. The span and
-duration clocks start before sampling. If cancellation occurs during sampling
+duration clocks start before sampling. On success or failure the span ends
+at its start time plus the same monotonic duration recorded in the histogram,
+even when the SDK clock has an offset. If cancellation occurs during sampling
 or span initialization, the span ends once initialization completes, using
 the original cancellation time.
 
@@ -418,10 +420,16 @@ user metadata and serialized entries. Use a fresh list for each composition.
 
 - Preserve the original hit objects when possible. When rebuilding an entry,
   use `KnowledgeTelemetry.forwardHit(original, rebuilt)` during conversion.
+  For a one-to-one conversion of an entire list, use
+  `KnowledgeTelemetry.mapHits(source, mapper)`. It builds an immutable list
+  and carries provenance during the business read, as the Viking backend does.
 - For a reorder, return `KnowledgeTelemetry.forward(source, reordered)`.
-  To transfer success for a large batch, `forward` checks the identities and
-  multiplicities of the hits in both in-memory lists, including mappings
-  made with `forwardHit`. Use an immutable destination or `mutableResults()`.
+  Use an immutable destination or `mutableResults()`. For batches of up to
+  64 in-memory hits, `forward` can verify identities and occurrence counts,
+  including conversions linked by `forwardHit`. Only a literal null matches a
+  null member. A missing or expired link cannot match it. Larger reorders
+  without existing proof are unknown. Telemetry does not scan both lists
+  or build an unbounded identity map to verify them.
   Pass only sources actually retained. If a known rejected hit survives at
   position 21, `KnowledgeTelemetry.forward(List.of(retainedHit), reordered)`
   passes that evidence without reading the next page. After filtering, omit
@@ -431,8 +439,10 @@ user metadata and serialized entries. Use a fresh list for each composition.
   prefix, use `KnowledgeTelemetry.forward(parent, List.of(retainedHit))`
   before rebuilding it with `forwardHit`. This also applies to custom records
   and deserialized Viking hits. Converting an unregistered object does not
-  establish success. Mark independent cache hits with `independent` before
-  mixing them in, so they can still succeed on their own.
+  establish success, even when the original appears in the first 20 hits.
+  Mark an independently obtained cache hit with
+  `KnowledgeTelemetry.independentHit(hit)` before mixing it in. This preserves
+  its individual provenance even beyond the 64-hit registration limit.
 - For a complete independent replacement, return
   `KnowledgeTelemetry.independent(cacheResults, knownCount)` using a count
   already available to the adapter. Lazy documents stay unread. For large

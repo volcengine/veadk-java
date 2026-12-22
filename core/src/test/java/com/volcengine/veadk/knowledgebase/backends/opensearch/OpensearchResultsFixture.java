@@ -4,9 +4,9 @@ package com.volcengine.veadk.knowledgebase.backends.opensearch;
 import com.volcengine.veadk.knowledgebase.KnowledgebaseEntry;
 import dev.langchain4j.data.embedding.Embedding;
 import java.io.IOException;
-import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.stream.IntStream;
 import org.mockito.Mockito;
 import org.opensearch.client.opensearch.OpenSearchClient;
 import org.opensearch.client.opensearch.core.SearchResponse;
@@ -21,9 +21,20 @@ public final class OpensearchResultsFixture {
         var client = Mockito.mock(OpenSearchClient.class);
         SearchResponse<Map> response =
                 Mockito.mock(SearchResponse.class, Mockito.RETURNS_DEEP_STUBS);
-        Hit<Map> hit = Mockito.mock(Hit.class);
-        Mockito.when(hit.source()).thenReturn(Map.of("text", "opensearch-hit"));
-        Mockito.when(response.hits().hits()).thenReturn(Collections.nCopies(size, hit));
+        var hits =
+                IntStream.range(0, size)
+                        .mapToObj(
+                                i ->
+                                        Hit.<Map>of(
+                                                b ->
+                                                        b.index("offline")
+                                                                .id(Integer.toString(i))
+                                                                .source(
+                                                                        Map.of(
+                                                                                "text",
+                                                                                "opensearch-hit"))))
+                        .toList();
+        Mockito.when(response.hits().hits()).thenReturn(hits);
         Mockito.doReturn(response)
                 .when(client)
                 .search(Mockito.any(java.util.function.Function.class), Mockito.eq(Map.class));

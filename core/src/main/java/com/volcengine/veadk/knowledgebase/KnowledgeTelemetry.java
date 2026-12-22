@@ -19,6 +19,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Function;
 
 /** Internal observation shared by the retrieval facade and Viking transport. */
 public final class KnowledgeTelemetry implements AutoCloseable {
@@ -204,6 +205,18 @@ public final class KnowledgeTelemetry implements AutoCloseable {
         return FailureTracker.VIKING.convert(source, converted);
     }
 
+    /** Convert every hit exactly once and carry the source batch into an immutable result. */
+    public static <T> List<KnowledgebaseEntry> mapHits(
+            List<T> source, Function<? super T, KnowledgebaseEntry> mapper) {
+        return FailureTracker.VIKING.mapHits(source, mapper);
+    }
+
+    /** Record an independently obtained hit while constructing a result. */
+    public static KnowledgebaseEntry independentHit(KnowledgebaseEntry hit) {
+        FailureTracker.VIKING.rememberHit(hit, FailureTracker.Outcome.VERIFIED_HIT);
+        return hit;
+    }
+
     /** Mutable storage for SDK results whose batch provenance expires on edits. */
     public static <E> List<E> mutableResults() {
         return new FailureTracker.MutableResults<>();
@@ -251,7 +264,8 @@ public final class KnowledgeTelemetry implements AutoCloseable {
 
     private void finish(String failure, long endNanos, Instant endTime) {
         if (!ended.compareAndSet(false, true)) return;
-        double seconds = (endNanos - started) / 1_000_000_000.0;
+        long elapsed = endNanos - started;
+        double seconds = elapsed / 1_000_000_000.0;
         try {
             if (failure != null) {
                 attempt(() -> span.setAttribute("error.type", failure));
@@ -281,8 +295,9 @@ public final class KnowledgeTelemetry implements AutoCloseable {
                         });
             }
         } finally {
-            if (endTime == null) attempt(span::end);
-            else attempt(() -> span.end(endTime));
+            // Pair the explicit start with our monotonic duration even when the
+            // provider uses a different clock. Cancellation has its own fixed instant.
+            attempt(() -> span.end(endTime == null ? startTime.plusNanos(elapsed) : endTime));
         }
     }
 

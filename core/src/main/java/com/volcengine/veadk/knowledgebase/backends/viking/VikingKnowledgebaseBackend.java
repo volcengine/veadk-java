@@ -87,17 +87,7 @@ public class VikingKnowledgebaseBackend implements BaseKnowledgebaseBackend {
         var hits =
                 wrapper.searchKnowledge(
                         collectionName, query, topK, null, rerank, chunkDiffusionCount);
-        // Stream.toList() can share an empty singleton across independent requests. Give each
-        // result its own identity to distinguish a failed request from a successful empty fallback.
-        List<KnowledgebaseEntry> entries =
-                hits.isEmpty()
-                        ? KnowledgeTelemetry.independent(
-                                java.util.Collections.unmodifiableList(new java.util.ArrayList<>()),
-                                0)
-                        : hits.stream()
-                                .map(VikingKnowledgebaseBackend::toKnowledgebaseEntry)
-                                .toList();
-        return KnowledgeTelemetry.forward(hits, entries);
+        return KnowledgeTelemetry.mapHits(hits, VikingKnowledgebaseBackend::toKnowledgebaseEntry);
     }
 
     private void ensureCollection() {
@@ -121,8 +111,7 @@ public class VikingKnowledgebaseBackend implements BaseKnowledgebaseBackend {
     private static KnowledgebaseEntry toKnowledgebaseEntry(
             com.volcengine.veadk.integration.vikingknowledgebase.KnowledgebaseEntry entry) {
         Map<String, String> metadata = entry.getMetadata() == null ? Map.of() : entry.getMetadata();
-        return KnowledgeTelemetry.forwardHit(
-                entry, new KnowledgebaseEntry(entry.getContent(), metadata));
+        return new KnowledgebaseEntry(entry.getContent(), metadata);
     }
 
     private static String validateCollectionName(String collectionName) {

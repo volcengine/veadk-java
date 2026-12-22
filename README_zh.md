@@ -349,7 +349,8 @@ export MODEL_AGENT_API_KEY="<your-ark-api-key>"
 创建冷查询的请求被取消时，不影响其他请求独立发起的订阅。
 遥测按取消时刻异步导出。如果阻塞的后端忽略中断，请求仍可能在取消后返回。
 已取消的订阅会在转换工具响应前丢弃迟到结果。Span 和耗时指标都从采样前开始计时。
-如果在采样或初始化期间取消，客户端 Span 会在初始化完成后按原取消时刻结束。
+成功或异常结束时，Span 的结束时间等于起点加上直方图记录的同一段单调时钟耗时，
+即使 SDK 的时钟有偏移也保持一致。如果在采样或初始化期间取消，客户端 Span 会在初始化完成后按原取消时刻结束。
 
 外层检索按实际返回的命中判定结果。即使先前请求失败，独立的缓存兜底仍可成功。
 
@@ -374,15 +375,20 @@ export MODEL_AGENT_API_KEY="<your-ark-api-key>"
 来源按对象身份跨线程保留，不写入用户元数据或序列化结果。每次组合结果时请使用新列表。
 
 - 尽量保留原命中对象。重建条目时，在转换处调用 `KnowledgeTelemetry.forwardHit(original, rebuilt)`。
+  如果需要对整批命中做一对一转换，可像 Viking 后端一样使用 `KnowledgeTelemetry.mapHits(source, mapper)`，
+  在业务读取时传递来源并生成不可变列表。
 - 重排时返回 `KnowledgeTelemetry.forward(source, reordered)`，只传入实际保留的来源。
-  传递大批次的成功凭据时，`forward` 会在两个已物化的列表中核对命中对象的身份和出现次数，
-  并识别通过 `forwardHit` 建立的映射。目标可使用不可变列表或 `mutableResults()`。
+  目标可使用不可变列表或 `mutableResults()`。对于不超过 64 项的内存批次，`forward` 可核对命中对象的
+  身份和出现次数，并识别通过 `forwardHit` 建立的映射。只有真实的 null 元素才能匹配原列表的 null，
+  缺失或已失效的映射不能代替它。更大批次的重排若无现成凭据则记为未知，遥测不会为核验而遍历
+  两个大列表或建立大小不受限的身份映射。
   若已知第 21 条是被拒的原始命中，可用 `KnowledgeTelemetry.forward(List.of(retainedHit), reordered)`
   传递这一信息，无需读取下一页。过滤后只传递保留项的来源，避免把已丢弃的错误传给缓存条目。
 - 过滤未知批次时，未能确认来源的条目仍应保留原批次的未知状态。若适配器从不透明列表或检查范围外
   取到了这样的条目，先用 `KnowledgeTelemetry.forward(parent, List.of(retainedHit))` 传递来源，
-  再用 `forwardHit` 重建。自定义 record 和反序列化的 Viking 命中也适用。转换未登记的对象不能证明成功。
-  已确认独立的缓存项在混入前用 `independent` 标记，单独保留时仍可记为成功。
+  再用 `forwardHit` 重建。自定义 record 和反序列化的 Viking 命中也适用。即使原件出现在前 20 项中，
+  转换未登记的对象也不能证明成功。将已确认独立的缓存项混入前，调用 `KnowledgeTelemetry.independentHit(hit)`
+  逐项标记。即使超出批次登记的前 64 项，这些命中也能保留独立来源。
 - 结果全部由独立缓存替换时，用已有的命中数返回
   `KnowledgeTelemetry.independent(cacheResults, knownCount)`，无需加载惰性文档。
   对于较长的内存列表，可使用不可变列表，或用 `KnowledgeTelemetry.mutableResults()` 创建可变列表，

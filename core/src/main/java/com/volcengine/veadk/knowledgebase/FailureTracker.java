@@ -17,11 +17,17 @@ import java.util.RandomAccess;
 import java.util.Set;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Function;
+import java.util.function.Predicate;
 import java.util.function.Supplier;
 
 /** Rejections follow the result objects, even when a worker has no execution context. */
 final class FailureTracker {
     static final FailureTracker VIKING = new FailureTracker();
+
+    // Bound both the work and the temporary identity map for explicit adapter
+    // transfers. This is separate from the number of hits eligible for preview.
+    private static final int MAX_PROOF_HITS = 64;
 
     // Raw records and integration DTOs cannot carry our transient fields. The
     // value holds only provenance, never the weak identity key or a span.
@@ -128,6 +134,15 @@ final class FailureTracker {
         }
 
         @Override
+        public boolean removeIf(Predicate<? super E> filter) {
+            // Compact the backing array once instead of shifting it after each match.
+            if (!data.removeIf(filter)) return false;
+            invalidate();
+            modCount++;
+            return true;
+        }
+
+        @Override
         protected void removeRange(int from, int to) {
             // AbstractList.clear and its sublists otherwise shift the tail per item.
             if (from == to) return;
@@ -184,12 +199,13 @@ final class FailureTracker {
         if (outcome.count() != null && (!inMemory || outcome.count() != result.size()))
             return result;
         if (outcome.count() != null
-                && outcome.count() > KnowledgePreview.MAX_HITS
-                && stable(result)) {
+                && stable(result)
+                && (outcome.count() > KnowledgePreview.MAX_HITS
+                        || (stable(source) && batchOrigin(source) != null))) {
             outcome = verifyReorder(source, result, outcome);
         }
         Outcome merged = bind(result, outcome);
-        if (merged.unknown()) rememberHits(result, Outcome.UNKNOWN, source);
+        if (merged.unknown()) rememberHits(result, Outcome.UNKNOWN);
         return result;
     }
 
@@ -207,11 +223,13 @@ final class FailureTracker {
                 : null;
     }
 
-    // Only explicit transfers of a confirmed, fully materialized large batch
-    // need a permutation check. Neither a size match nor a clean preview is proof.
+    // A size match or clean preview cannot prove a permutation of a certified batch.
     private Outcome verifyReorder(List<?> source, List<?> result, Outcome success) {
         if (source == result) return success;
         if (!stable(source)) return Outcome.UNKNOWN;
+        if (success.count() > MAX_PROOF_HITS
+                && (source.getClass() != COPIES || result.getClass() != COPIES))
+            return Outcome.UNKNOWN;
         var remaining = new IdentityHashMap<Object, Integer>();
         // nCopies can represent billions of occurrences with just one reference.
         if (source.getClass() == COPIES) {
@@ -222,9 +240,15 @@ final class FailureTracker {
         int occurrences = result.getClass() == COPIES ? result.size() : 1;
         for (int i = 0; i < result.size(); i += occurrences) {
             Object hit = result.get(i);
-            Outcome item = hitOrigin(hit);
+            // A literal null can be reordered like any other member. An absent
+            // or collected conversion link cannot stand in for a literal null.
+            Outcome item = hit == null ? null : hitOrigin(hit);
             if (item != null && item.error() != null) return item;
-            Object key = remaining.containsKey(hit) ? hit : convertedFrom(hit);
+            Object key = hit;
+            if (!remaining.containsKey(hit)) {
+                key = convertedFrom(hit);
+                if (key == null) return Outcome.UNKNOWN;
+            }
             Integer copies = remaining.get(key);
             if (copies == null || copies < occurrences || (item != null && item.unknown()))
                 return Outcome.UNKNOWN;
@@ -234,39 +258,21 @@ final class FailureTracker {
         return remaining.isEmpty() ? success : Outcome.UNKNOWN;
     }
 
-    private void rememberHits(List<?> list, Outcome origin, List<?> parent) {
+    private void rememberHits(List<?> list, Outcome origin) {
         if (!materialized(list)) return;
-        // An explicit independent snapshot certifies every existing member,
-        // including hits that may later be selected beyond the preview window.
         int limit =
-                origin == Outcome.VERIFIED_HIT && stable(list)
-                        ? list.size()
-                        : Math.min(list.size(), KnowledgePreview.MAX_HITS);
+                Math.min(
+                        list.size(), origin.unknown() ? KnowledgePreview.MAX_HITS : MAX_PROOF_HITS);
         if (list.getClass() == COPIES) limit = Math.min(limit, 1);
         for (int i = 0; i < limit; i++) {
             Object hit = list.get(i);
-            if (hit == null || hitOrigin(hit) != null) continue;
-            // The unchecked tail of a materialized batch does not change an
-            // individually mapped, clean hit from its inspected prefix.
-            if (parent != null && retainedFromPrefix(parent, convertedFrom(hit))) continue;
-            rememberHit(hit, origin);
+            // Only an actual hit credential survives an unknown selection.
+            // Seeing a conversion's original in the prefix proves no such thing.
+            if (hit != null && hitOrigin(hit) == null) rememberHit(hit, origin);
         }
     }
 
-    private boolean retainedFromPrefix(List<?> parent, Object original) {
-        if (!(original instanceof KnowledgebaseEntry entry)
-                || entry.convertedFrom != null
-                || parent instanceof MutableResults<?> batch && batch.edited
-                || !materialized(parent)
-                || batchOrigin(parent) != null
-                || parent.size() <= KnowledgePreview.MAX_HITS) return false;
-        for (int i = 0; i < KnowledgePreview.MAX_HITS; i++) {
-            if (parent.get(i) == original) return true;
-        }
-        return false;
-    }
-
-    private void rememberHit(Object hit, Outcome origin) {
+    void rememberHit(Object hit, Outcome origin) {
         if (hit instanceof KnowledgebaseEntry entry) {
             if (entry.retrievalOrigin == null) entry.retrievalOrigin = origin;
         } else if (hit != null) {
@@ -279,7 +285,7 @@ final class FailureTracker {
         Outcome origin = count < 0 ? Outcome.UNKNOWN : Outcome.success(count);
         if (result instanceof MutableResults<?> batch) batch.origin = origin;
         else sources.put(result, origin);
-        rememberHits(result, count < 0 ? Outcome.UNKNOWN : Outcome.VERIFIED_HIT, null);
+        rememberHits(result, count < 0 ? Outcome.UNKNOWN : Outcome.VERIFIED_HIT);
     }
 
     void transport(List<?> result, String error) {
@@ -294,6 +300,38 @@ final class FailureTracker {
         } else {
             bind(result, Outcome.rejected(error));
         }
+    }
+
+    // Mapping is the business read. Carry evidence as each DTO is built, without
+    // reconstructing the permutation or revisiting either list afterwards.
+    <T> List<KnowledgebaseEntry> mapHits(
+            List<T> source, Function<? super T, KnowledgebaseEntry> mapper) {
+        class Mapping {
+            Outcome origin =
+                    source instanceof MutableResults<?> batch && batch.origin != null
+                            ? batch.origin
+                            : originOf(source);
+
+            KnowledgebaseEntry apply(T hit) {
+                var entry = convert(hit, mapper.apply(hit));
+                if (hit == null && entry == null) return null;
+                Outcome item = hitOrigin(entry);
+                if (item == null) {
+                    if (origin.count() == null) rememberHit(entry, Outcome.UNKNOWN);
+                } else if (item.count() == null) {
+                    origin = origin.merge(item);
+                }
+                return entry;
+            }
+        }
+        var mapping = new Mapping();
+        var result = source.stream().sequential().map(mapping::apply).toList();
+        if (result.isEmpty()) {
+            // Stream.toList() can share an empty singleton across requests.
+            result = Collections.unmodifiableList(new ArrayList<>());
+        }
+        bind(result, mapping.origin);
+        return result;
     }
 
     KnowledgebaseEntry convert(Object hit, KnowledgebaseEntry entry) {
