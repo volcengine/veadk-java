@@ -2,17 +2,19 @@
 package com.volcengine.veadk.knowledgebase;
 
 import com.google.common.collect.ForwardingList;
+import com.google.common.collect.ImmutableList;
+import com.google.common.collect.Lists;
 import com.google.common.collect.MapMaker;
 import java.util.List;
 import java.util.concurrent.ConcurrentMap;
-import java.util.function.BiConsumer;
 
-/** Inspect backend lists without holding the cancellation lock or the marker lock. */
+/** Rejections follow the result objects, even when a worker has no execution context. */
 final class FailureTracker {
-    // Guava weak keys use identity, so neither the hits nor their contents are retained.
-    private volatile ConcurrentMap<Object, String> failures;
+    static final FailureTracker VIKING = new FailureTracker();
 
-    private boolean closed;
+    // Weak keys compare by identity. Only the rejection category outlives an execution,
+    // without retaining the response, its contents or its trace context.
+    private final ConcurrentMap<Object, String> failures = new MapMaker().weakKeys().makeMap();
 
     // An empty failure has no entry to carry its status across a scheduler boundary.
     // Delegate to the original list so a mutable fallback can still be populated.
@@ -34,77 +36,72 @@ final class FailureTracker {
     <E> List<E> forward(List<E> entries, String error) {
         if (entries == null) return null;
         if (entries.isEmpty()) {
-            reject(entries, error);
             return new RejectedEmpty<>(entries, error);
         }
-        for (E entry : entries) {
-            if (entry instanceof KnowledgebaseEntry hit) hit.retrievalError = error;
-            if (entry != null) reject(entry, error);
-        }
+        mark(entries, error);
         return entries;
     }
 
     void mark(List<?> result, String error) {
         if (result == null) return;
-        if (error == null) {
-            // ImmutableList.copyOf can reuse a shared empty list on a later successful search.
-            var known = failures;
-            if (known != null && result.isEmpty()) known.remove(result);
-            return;
-        }
         if (result.isEmpty()) {
-            reject(result, error);
-        } else {
+            // Only per-call lists can carry an empty failure.
+            if (error == null) failures.remove(result);
+            else failures.put(result, error);
+        } else if (error != null) {
             for (Object hit : result) {
-                if (hit != null) reject(hit, error);
+                if (hit instanceof KnowledgebaseEntry entry) entry.retrievalError = error;
+                else if (hit != null) failures.put(hit, error);
             }
         }
     }
 
-    synchronized void reject(Object identity, String error) {
-        if (closed) return;
-        if (failures == null) failures = new MapMaker().weakKeys().concurrencyLevel(1).makeMap();
-        failures.put(identity, error);
+    private String emptyFailure(List<?> result) {
+        return result instanceof RejectedEmpty<?> empty ? empty.error : failures.get(result);
+    }
+
+    <E> ImmutableList<E> toolCopy(List<E> source) {
+        ImmutableList<E> copy = ImmutableList.copyOf(source);
+        if (!copy.isEmpty()) return copy;
+        String error = emptyFailure(source);
+        if (error == null) return copy;
+
+        // Guava canonicalizes empty copyOf, builder and subList results. Its immutable
+        // string view gives each failed call a distinct list while preserving the public
+        // ImmutableList return type. The empty view can never contain an element.
+        @SuppressWarnings("unchecked")
+        ImmutableList<E> rejected = (ImmutableList<E>) (ImmutableList<?>) Lists.charactersOf("");
+        failures.put(rejected, error);
+        return rejected;
     }
 
     String failure(List<?> result) {
         return failure(result, null);
     }
 
-    String failure(List<?> result, BiConsumer<Object, String> forward) {
+    <E> String failure(List<E> result, List<E> preview) {
         if (result == null) return null;
-        var known = failures;
-        if (result.isEmpty()) {
-            String error =
-                    result instanceof RejectedEmpty<?> empty
-                            ? empty.error
-                            : known == null ? null : known.get(result);
-            if (error != null && forward != null) forward.accept(result, error);
-            return error;
-        }
-        // A mixed list must not produce a preview. Only rejected entries keep their
-        // status if the enclosing backend subsequently filters the list.
-        String first = null;
-        // With no local failure, check only the preview window for entries that crossed
-        // threads. Avoid materializing an arbitrary backend's entire lazy result.
-        int remaining = known == null ? KnowledgePreview.MAX_HITS : Integer.MAX_VALUE;
+        String emptyError = emptyFailure(result);
+        if (emptyError != null && result.isEmpty()) return emptyError;
+        // Only the preview window can contribute documents. A previous rejection must
+        // never force a complete traversal of an unrelated, potentially lazy fallback.
+        int remaining = KnowledgePreview.MAX_HITS;
         var hits = result.iterator();
         while (remaining-- > 0 && hits.hasNext()) {
-            Object hit = hits.next();
+            E hit = hits.next();
+            // Preview the same objects we checked, without a second read of a lazy list.
+            if (preview != null) preview.add(hit);
             if (hit == null) continue;
-            String error = known == null ? null : known.get(hit);
-            if (error == null && hit instanceof KnowledgebaseEntry entry)
-                error = entry.retrievalError;
-            if (error == null) continue;
-            if (forward == null) return error;
-            if (first == null) first = error;
-            forward.accept(hit, error);
+            String error =
+                    hit instanceof KnowledgebaseEntry entry
+                            ? entry.retrievalError
+                            : failures.get(hit);
+            if (error != null) return error;
         }
-        return first;
+        return null;
     }
 
-    synchronized void clear() {
-        closed = true;
-        failures = null;
+    void clear() {
+        failures.clear();
     }
 }

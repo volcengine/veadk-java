@@ -33,6 +33,7 @@ import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse.BodyHandlers;
 import java.nio.ByteBuffer;
+import java.nio.charset.Charset;
 import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
@@ -44,6 +45,8 @@ import java.util.List;
 import java.util.Map;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.http.Header;
+import org.apache.http.ParseException;
+import org.apache.http.entity.ContentType;
 import org.apache.http.message.BasicHeader;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -386,11 +389,10 @@ public class VikingKnowledgebaseWrapper extends BaseServiceImpl {
     private VikingHttpResponse postWithAkSk(String action, String bodyStr) throws IOException {
         RawResponse response = json(action, null, bodyStr);
         byte[] data = response.getData();
-        String body = data == null ? "" : new String(data, StandardCharsets.UTF_8);
         int status = response.getCode();
         if (status != SdkError.SUCCESS.getNumber() && response.getHttpCode() >= 400)
             status = response.getHttpCode();
-        return new VikingHttpResponse(status, body, data);
+        return new VikingHttpResponse(status, data, StandardCharsets.UTF_8);
     }
 
     private VikingHttpResponse postWithApiKey(String path, String bodyStr) throws IOException {
@@ -417,16 +419,23 @@ public class VikingKnowledgebaseWrapper extends BaseServiceImpl {
     static class VikingHttpResponse {
         private final int statusCode;
         private final String body;
-        private final byte[] signedBody;
+        private final byte[] rawBody;
 
         VikingHttpResponse(int statusCode, String body) {
             this(statusCode, body, null);
         }
 
-        private VikingHttpResponse(int statusCode, String body, byte[] signedBody) {
+        private VikingHttpResponse(int statusCode, byte[] data, Charset charset) {
+            this(
+                    statusCode,
+                    data == null ? "" : new String(data, charset),
+                    StandardCharsets.UTF_8.equals(charset) ? data : null);
+        }
+
+        private VikingHttpResponse(int statusCode, String body, byte[] rawBody) {
             this.statusCode = statusCode;
             this.body = body;
-            this.signedBody = signedBody;
+            this.rawBody = rawBody;
         }
 
         boolean isSuccess() {
@@ -445,7 +454,7 @@ public class VikingKnowledgebaseWrapper extends BaseServiceImpl {
         JsonNode parseBody() throws IOException {
             JsonNode root = JSONUtil.parseJson(body());
             JsonNode hits = root.path("data").path("result_list");
-            if (signedBody == null || !hits.isArray() || body.indexOf('\uFFFD') < 0) return root;
+            if (rawBody == null || !hits.isArray() || body.indexOf('\uFFFD') < 0) return root;
 
             // A literal U+FFFD is a valid ID character. Only an ID whose decoded value
             // changes with the decoder's replacement character contains malformed bytes.
@@ -454,7 +463,7 @@ public class VikingKnowledgebaseWrapper extends BaseServiceImpl {
                             .newDecoder()
                             .onMalformedInput(CodingErrorAction.REPLACE)
                             .replaceWith("\uFFFC")
-                            .decode(ByteBuffer.wrap(signedBody))
+                            .decode(ByteBuffer.wrap(rawBody))
                             .toString();
             if (body.equals(alternate)) return root;
             JsonNode check = JSONUtil.parseJson(alternate).path("data").path("result_list");
@@ -479,9 +488,21 @@ public class VikingKnowledgebaseWrapper extends BaseServiceImpl {
         @Override
         public VikingHttpResponse send(HttpRequest request)
                 throws IOException, InterruptedException {
-            java.net.http.HttpResponse<String> response =
-                    httpClient.send(request, BodyHandlers.ofString());
-            return new VikingHttpResponse(response.statusCode(), response.body());
+            var response = httpClient.send(request, BodyHandlers.ofByteArray());
+            // Keep the declared charset behavior of BodyHandlers.ofString() while retaining
+            // the original UTF-8 bytes for point ID validation.
+            Charset charset;
+            try {
+                charset =
+                        response.headers()
+                                .firstValue("Content-Type")
+                                .map(ContentType::parse)
+                                .map(ContentType::getCharset)
+                                .orElse(StandardCharsets.UTF_8);
+            } catch (ParseException | IllegalArgumentException ignored) {
+                charset = StandardCharsets.UTF_8;
+            }
+            return new VikingHttpResponse(response.statusCode(), response.body(), charset);
         }
     }
 }

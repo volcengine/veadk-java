@@ -15,6 +15,7 @@ import io.opentelemetry.api.trace.StatusCode;
 import io.opentelemetry.context.Context;
 import io.opentelemetry.context.Scope;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicBoolean;
 
@@ -39,6 +40,7 @@ public final class KnowledgeTelemetry implements AutoCloseable {
     private Context context;
     private DoubleHistogram histogram;
     private String error;
+    private Long resultCount;
     private List<KnowledgebaseEntry> entries;
     private JsonNode hits;
 
@@ -130,7 +132,23 @@ public final class KnowledgeTelemetry implements AutoCloseable {
     }
 
     void results(List<KnowledgebaseEntry> entries) {
-        this.entries = entries;
+        try {
+            if (ended.get() || entries == null) return;
+            boolean recording = span.isRecording();
+            if (!recording && histogram == null) return;
+
+            List<KnowledgebaseEntry> preview =
+                    recording && KnowledgePreview.enabled() ? new ArrayList<>() : null;
+            String failure = FailureTracker.VIKING.failure(entries, preview);
+            if (failure != null) {
+                failed(failure);
+            } else if (recording) {
+                resultCount = (long) entries.size();
+                this.entries = preview;
+            }
+        } catch (RuntimeException ignored) {
+            // Inspection must not fail a search or export an unverified lazy result.
+        }
     }
 
     public void failed(String type) {
@@ -142,22 +160,17 @@ public final class KnowledgeTelemetry implements AutoCloseable {
     }
 
     public <T> List<T> outcome(List<T> result) {
-        if (error != null && owner != null) {
-            owner.mark(result, error);
-        }
+        if (error != null) FailureTracker.VIKING.mark(result, error);
         return result;
     }
 
     /** Transfer a known failure only through the backend's conversion of that result. */
     public static <T> List<T> forward(List<?> source, List<T> converted) {
-        var current = Context.current().get(Retrieval.KEY);
-        if (current != null) {
-            try {
-                var error = current.failure(source);
-                if (error != null) return current.forward(converted, error);
-            } catch (RuntimeException ignored) {
-                // Instrumentation must not turn inspection of a lazy list into a business error.
-            }
+        try {
+            var error = FailureTracker.VIKING.failure(source);
+            if (error != null) return FailureTracker.VIKING.forward(converted, error);
+        } catch (RuntimeException ignored) {
+            // Instrumentation must not turn inspection of a lazy list into a business error.
         }
         return converted;
     }
@@ -186,9 +199,8 @@ public final class KnowledgeTelemetry implements AutoCloseable {
                 attempt(
                         () -> {
                             if (!span.isRecording()) return;
-                            if (entries != null)
-                                span.setAttribute(
-                                        "veadk.retrieval.result_count", (long) entries.size());
+                            if (resultCount != null)
+                                span.setAttribute("veadk.retrieval.result_count", resultCount);
                             if (!KnowledgePreview.enabled()) return;
                             if (entries != null) KnowledgePreview.retrieval(span, query, entries);
                             else if (hits != null) KnowledgePreview.viking(span, query, topK, hits);

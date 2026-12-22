@@ -22,8 +22,11 @@ import io.opentelemetry.context.Context;
 import io.opentelemetry.context.ContextKey;
 import io.opentelemetry.sdk.OpenTelemetrySdk;
 import io.opentelemetry.sdk.common.CompletableResultCode;
+import io.opentelemetry.sdk.metrics.ExemplarFilter;
+import io.opentelemetry.sdk.metrics.InstrumentSelector;
 import io.opentelemetry.sdk.metrics.InstrumentType;
 import io.opentelemetry.sdk.metrics.SdkMeterProvider;
+import io.opentelemetry.sdk.metrics.View;
 import io.opentelemetry.sdk.metrics.data.AggregationTemporality;
 import io.opentelemetry.sdk.metrics.data.MetricData;
 import io.opentelemetry.sdk.metrics.export.CollectionRegistration;
@@ -35,6 +38,7 @@ import io.opentelemetry.sdk.trace.export.SpanExporter;
 import io.opentelemetry.sdk.trace.samplers.Sampler;
 import io.reactivex.rxjava3.schedulers.Schedulers;
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.nio.charset.StandardCharsets;
 import java.util.Collection;
 import java.util.Collections;
@@ -142,7 +146,7 @@ class KnowledgeTelemetryTest {
     }
 
     private static RawResponse ok(String body) {
-        return new RawResponse(body.getBytes(StandardCharsets.UTF_8), 0, null);
+        return new RawResponse(body.getBytes(StandardCharsets.UTF_8), 0, null, null, 200);
     }
 
     private MetricData metric(String name) {
@@ -817,7 +821,7 @@ class KnowledgeTelemetryTest {
         var lazy =
                 new java.util.AbstractList<KnowledgebaseEntry>() {
                     public KnowledgebaseEntry get(int index) {
-                        if (index == 30) throw new IllegalStateException("not loaded");
+                        if (index == 10) throw new IllegalStateException("not loaded");
                         return new KnowledgebaseEntry("cached", Map.of());
                     }
 
@@ -836,6 +840,349 @@ class KnowledgeTelemetryTest {
         assertThat(hits.get(0).getContent()).isEqualTo("cached");
         assertThat(spans.get(2).getAttributes().toString())
                 .doesNotContain("gen_ai.retrieval.documents");
+    }
+
+    @Test
+    void bareVikingWorkerPreservesRejectionWithoutAnEnclosingContext() throws Exception {
+        var bare =
+                new VikingKnowledgebaseBackend(
+                        "fixture",
+                        wrapper(() -> ok(HIT.replace("\"code\":0", "\"code\":42"))),
+                        true,
+                        3,
+                        false);
+        var executor = Executors.newSingleThreadExecutor();
+        try {
+            var outer =
+                    custom(
+                            (query, topK) -> {
+                                var hits =
+                                        CompletableFuture.supplyAsync(
+                                                        () -> {
+                                                            try {
+                                                                return bare.search(query, topK);
+                                                            } catch (IOException ex) {
+                                                                throw new UncheckedIOException(ex);
+                                                            }
+                                                        },
+                                                        executor)
+                                                .join();
+                                return query.equals("cache")
+                                        ? List.of(new KnowledgebaseEntry("cached", Map.of()))
+                                        : hits;
+                            });
+            var hit = outer.search("question").get(0);
+            assertThat(hit.getContent()).isEqualTo("found");
+            assertThat(hit.getMetadata())
+                    .containsExactlyInAnyOrderEntriesOf(
+                            Map.of("user", "private", "id", "match", "score", "0"));
+            assertThat(JSONUtil.toJson(hit))
+                    .doesNotContain("retrievalError", "VikingBusinessError");
+            assertThat(spans).extracting(SpanData::getName).containsExactly(CLIENT, "retrieval");
+            assertThat(spans)
+                    .allSatisfy(
+                            span -> {
+                                assertThat(span.getStatus().getStatusCode())
+                                        .isEqualTo(StatusCode.ERROR);
+                                assertThat(
+                                                span.getAttributes()
+                                                        .get(AttributeKey.stringKey("error.type")))
+                                        .isEqualTo("VikingBusinessError");
+                                assertThat(span.getAttributes().toString())
+                                        .doesNotContain(
+                                                "question",
+                                                "found",
+                                                "match",
+                                                "gen_ai.retrieval.documents",
+                                                "gen_ai.retrieval.query.text",
+                                                "veadk.retrieval.result_count",
+                                                "veadk.knowledge.viking.request",
+                                                "veadk.knowledge.viking.response");
+                            });
+            duration(CLIENT_DURATION, 1, "VikingBusinessError");
+            duration(RETRIEVAL_DURATION, 1, "VikingBusinessError");
+
+            assertThat(outer.search("cache").get(0).getContent()).isEqualTo("cached");
+            assertThat(spans.get(3).getStatus().getStatusCode()).isEqualTo(StatusCode.UNSET);
+            assertThat(spans.get(3).getAttributes().toString())
+                    .contains("cached")
+                    .doesNotContain("found");
+        } finally {
+            executor.shutdownNow();
+        }
+    }
+
+    @Test
+    @SetEnvironmentVariable(key = "ADK_CAPTURE_MESSAGE_CONTENT_IN_SPANS", value = "false")
+    void collectionViewAloneLeavesSampledExemplarsAndSpans() throws Exception {
+        String key = "gen_ai.knowledge.collection";
+        var collection = AttributeKey.stringKey(key);
+        for (boolean disableExemplars : List.of(false, true)) {
+            cleanup();
+            spans.clear();
+            var meters =
+                    SdkMeterProvider.builder()
+                            .registerMetricReader(reader)
+                            .registerView(
+                                    InstrumentSelector.builder().setName(CLIENT_DURATION).build(),
+                                    View.builder()
+                                            .setAttributeFilter(name -> !key.equals(name))
+                                            .build());
+            if (disableExemplars) meters.setExemplarFilter(ExemplarFilter.alwaysOff());
+            sdk =
+                    OpenTelemetrySdk.builder()
+                            .setMeterProvider(meters.build())
+                            .setTracerProvider(
+                                    SdkTracerProvider.builder()
+                                            .setSampler(Sampler.alwaysOn())
+                                            .addSpanProcessor(
+                                                    SimpleSpanProcessor.create(exporter()))
+                                            .build())
+                            .buildAndRegisterGlobal();
+            viking(() -> ok(HIT)).search("query");
+            var client = spans.get(0);
+            assertThat(client.getName()).isEqualTo(CLIENT);
+            assertThat(client.getAttributes().get(collection)).isEqualTo("fixture");
+            var points = metric(CLIENT_DURATION).getHistogramData().getPoints();
+            assertThat(points).hasSize(1);
+            var point = points.iterator().next();
+            assertThat(point.getAttributes().get(collection)).isNull();
+            if (disableExemplars) {
+                assertThat(point.getExemplars()).isEmpty();
+            } else {
+                assertThat(point.getExemplars())
+                        .singleElement()
+                        .satisfies(
+                                exemplar -> {
+                                    assertThat(exemplar.getFilteredAttributes().get(collection))
+                                            .isEqualTo("fixture");
+                                    assertThat(exemplar.getSpanContext().getSpanId())
+                                            .isEqualTo(client.getSpanId());
+                                });
+            }
+        }
+    }
+
+    @Test
+    void firstFailedEmptyToolListStillFailsAfterSuccess() throws Exception {
+        assertFirstEmptyToolResult(true);
+    }
+
+    @Test
+    void firstSuccessfulEmptyToolListStillSucceedsAfterFailure() throws Exception {
+        assertFirstEmptyToolResult(false);
+    }
+
+    private void assertFirstEmptyToolResult(boolean failureFirst) throws Exception {
+        var failed = viking(() -> new RawResponse(null, 10005, null, null, 503));
+        var success = viking(() -> ok("{}"));
+        var outer =
+                custom(
+                        (query, k) -> {
+                            var first =
+                                    (failureFirst ? failed : success)
+                                            .searchKnowledgebase("one")
+                                            .blockingGet()
+                                            .getKnowledgebaseEntries();
+                            var second =
+                                    (failureFirst ? success : failed)
+                                            .searchKnowledgebase("two")
+                                            .blockingGet()
+                                            .getKnowledgebaseEntries();
+                            assertThat(second).isEmpty();
+                            assertThat(JSONUtil.toJson(first)).isEqualTo("[]");
+                            return first;
+                        });
+        assertThat(outer.search("outer")).isEmpty();
+        assertThat(spans).hasSize(5);
+        var result = spans.get(4);
+        assertThat(result.getStatus().getStatusCode())
+                .isEqualTo(failureFirst ? StatusCode.ERROR : StatusCode.UNSET);
+        assertThat(result.getAttributes().get(AttributeKey.stringKey("error.type")))
+                .isEqualTo(failureFirst ? "503" : null);
+        assertThat(result.getAttributes().get(AttributeKey.longKey("veadk.retrieval.result_count")))
+                .isEqualTo(failureFirst ? null : 0L);
+        assertThat(
+                        result.getAttributes()
+                                .get(AttributeKey.stringKey("gen_ai.retrieval.query.text")))
+                .isEqualTo(failureFirst ? null : "outer");
+    }
+
+    @Test
+    void emptyToolFailuresKeepTheirOwnStatusAcrossWorkers() throws Exception {
+        var unavailable = viking(() -> new RawResponse(null, 10005, null, null, 503));
+        var rejected = viking(() -> ok("{\"code\":42}"));
+        var first =
+                unavailable
+                        .searchKnowledgebase("one")
+                        .subscribeOn(Schedulers.io())
+                        .blockingGet()
+                        .getKnowledgebaseEntries();
+        var second = rejected.searchKnowledgebase("two").blockingGet().getKnowledgebaseEntries();
+        assertThat(first).isNotSameAs(second).isEmpty();
+        assertThat(second).isEmpty();
+        var outer = custom((q, k) -> first);
+        assertThat(outer.search("outer")).isEmpty();
+        assertThat(spans.get(4).getAttributes().get(AttributeKey.stringKey("error.type")))
+                .isEqualTo("503");
+    }
+
+    private static final class CountingList extends java.util.AbstractList<KnowledgebaseEntry> {
+        int sizes;
+        int reads;
+        int highest = -1;
+
+        public int size() {
+            sizes++;
+            return 100_000;
+        }
+
+        public KnowledgebaseEntry get(int index) {
+            highest = Math.max(highest, index);
+            reads++;
+            return new KnowledgebaseEntry("cached", Map.of());
+        }
+    }
+
+    @Test
+    void noProviderDoesNotReadLazyResultsBeforeCaller() throws Exception {
+        cleanup();
+        var lazy = new CountingList();
+        var outer = custom((q, k) -> lazy);
+        var sync = outer.search("sync");
+        var async = outer.searchAsync("async").blockingGet();
+        assertThat(lazy.reads).isZero();
+        assertThat(lazy.sizes).isZero();
+        assertThat(sync.get(0).getContent()).isEqualTo("cached");
+        assertThat(async.get(0).getContent()).isEqualTo("cached");
+        assertThat(lazy.reads).isEqualTo(2);
+    }
+
+    @Test
+    void earlierFailureDoesNotForceFullTraversalOfLazyFallback() throws Exception {
+        var inner = viking(() -> ok(HIT.replace("\"code\":0", "\"code\":42")));
+        var lazy = new CountingList();
+        var outer =
+                custom(
+                        (q, k) -> {
+                            inner.search(q);
+                            return lazy;
+                        });
+        var result = outer.search("query");
+        assertThat(lazy.highest).isLessThan(20);
+        assertThat(lazy.reads).isEqualTo(20);
+        assertThat(result).isSameAs(lazy);
+        assertThat(spans.get(2).getStatus().getStatusCode()).isEqualTo(StatusCode.UNSET);
+        assertThat(
+                        spans.get(2)
+                                .getAttributes()
+                                .get(AttributeKey.longKey("veadk.retrieval.result_count")))
+                .isEqualTo(100_000L);
+        assertThat(spans.get(2).getAttributes().toString())
+                .contains("cached")
+                .doesNotContain("found");
+    }
+
+    @Test
+    void cancellationReachesActiveGrandchildAfterMiddleSearchReturns() throws Exception {
+        var entered = new CountDownLatch(1);
+        var middleReturned = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var exported = new CountDownLatch(4);
+        onExport = exported::countDown;
+        var worker = Executors.newSingleThreadExecutor();
+        var grandchild = Executors.newSingleThreadExecutor();
+        var inner =
+                viking(
+                        () -> {
+                            entered.countDown();
+                            Uninterruptibles.awaitUninterruptibly(release);
+                            return ok(HIT);
+                        });
+        var middle =
+                custom(
+                        (q, k) -> {
+                            grandchild.submit(
+                                    Context.current()
+                                            .wrap(
+                                                    (Callable<List<KnowledgebaseEntry>>)
+                                                            () -> inner.search("child")));
+                            assertThat(
+                                            Uninterruptibles.awaitUninterruptibly(
+                                                    entered, 5, TimeUnit.SECONDS))
+                                    .isTrue();
+                            return List.of();
+                        });
+        var outer =
+                custom(
+                        (q, k) -> {
+                            middle.search("middle");
+                            middleReturned.countDown();
+                            Uninterruptibles.awaitUninterruptibly(release);
+                            return List.of();
+                        });
+        try {
+            var pending = outer.searchAsync("outer").subscribeOn(Schedulers.from(worker)).test();
+            assertThat(middleReturned.await(5, TimeUnit.SECONDS)).isTrue();
+            assertThat(spans)
+                    .singleElement()
+                    .satisfies(
+                            s ->
+                                    assertThat(s.getStatus().getStatusCode())
+                                            .isEqualTo(StatusCode.UNSET));
+            pending.dispose();
+            assertThat(exported.await(5, TimeUnit.SECONDS)).isTrue();
+            var cancelled = spans.subList(1, 4);
+            assertThat(cancelled)
+                    .extracting(SpanData::getName)
+                    .containsExactlyInAnyOrder(CLIENT, "retrieval", "retrieval");
+            assertThat(cancelled)
+                    .allSatisfy(
+                            span -> {
+                                assertThat(span.getStatus().getStatusCode())
+                                        .isEqualTo(StatusCode.ERROR);
+                                assertThat(
+                                                span.getAttributes()
+                                                        .get(AttributeKey.stringKey("error.type")))
+                                        .isEqualTo("CancellationException");
+                                assertThat(span.getAttributes().toString())
+                                        .doesNotContain(
+                                                "found",
+                                                "question",
+                                                "gen_ai.retrieval.query.text",
+                                                "gen_ai.retrieval.documents",
+                                                "veadk.retrieval.result_count",
+                                                "veadk.knowledge.viking.request",
+                                                "veadk.knowledge.viking.response");
+                            });
+            duration(CLIENT_DURATION, 1, "CancellationException");
+            var backend = AttributeKey.stringKey("veadk.knowledge.backend");
+            var error = AttributeKey.stringKey("error.type");
+            assertThat(metric(RETRIEVAL_DURATION).getHistogramData().getPoints())
+                    .filteredOn(p -> "viking".equals(p.getAttributes().get(backend)))
+                    .singleElement()
+                    .satisfies(
+                            p -> {
+                                assertThat(p.getCount()).isOne();
+                                assertThat(p.getAttributes().get(error))
+                                        .isEqualTo("CancellationException");
+                            });
+            release.countDown();
+            worker.submit(() -> {}).get(5, TimeUnit.SECONDS);
+            grandchild.submit(() -> {}).get(5, TimeUnit.SECONDS);
+            pending.assertNoValues().assertNoErrors();
+            assertThat(spans).hasSize(4);
+            duration(CLIENT_DURATION, 1, "CancellationException");
+            assertThat(metric(RETRIEVAL_DURATION).getHistogramData().getPoints())
+                    .allSatisfy(p -> assertThat(p.getCount()).isOne())
+                    .hasSize(3);
+        } finally {
+            release.countDown();
+            worker.shutdownNow();
+            grandchild.shutdownNow();
+            worker.awaitTermination(5, TimeUnit.SECONDS);
+            grandchild.awaitTermination(5, TimeUnit.SECONDS);
+        }
     }
 
     @Test

@@ -19,7 +19,10 @@ import io.opentelemetry.sdk.OpenTelemetrySdk;
 import io.opentelemetry.sdk.trace.ReadableSpan;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.net.http.HttpClient;
+import java.net.http.HttpHeaders;
 import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
 import java.net.http.HttpTimeoutException;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
@@ -33,6 +36,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junitpioneer.jupiter.ClearEnvironmentVariable;
 import org.mockito.Mockito;
 
 class VikingKnowledgebaseWrapperTest {
@@ -181,7 +185,18 @@ class VikingKnowledgebaseWrapperTest {
     }
 
     @Test
-    void signedSearchSkipsOnlyPointIdsWithMalformedUtf8() {
+    @ClearEnvironmentVariable(key = "ADK_CAPTURE_MESSAGE_CONTENT_IN_SPANS")
+    void signedSearchSkipsOnlyPointIdsWithMalformedUtf8() throws Exception {
+        assertPointIds(false);
+    }
+
+    @Test
+    @ClearEnvironmentVariable(key = "ADK_CAPTURE_MESSAGE_CONTENT_IN_SPANS")
+    void apiKeySearchSkipsOnlyPointIdsWithMalformedUtf8() throws Exception {
+        assertPointIds(true);
+    }
+
+    private void assertPointIds(boolean apiKey) throws Exception {
         byte[] body =
                 """
                 {"data":{"result_list":[
@@ -197,20 +212,98 @@ class VikingKnowledgebaseWrapperTest {
             if (body[i] == '!') body[i] = (byte) 0xff;
             if (body[i] == '?') body[i] = (byte) 0x80;
         }
-        Mockito.doReturn(new RawResponse(body, 0, null))
-                .when(vikingKnowledgebaseWrapper)
-                .json(anyString(), isNull(), anyString());
+        var span = new AtomicReference<Span>();
+        GlobalOpenTelemetry.resetForTest();
+        try (var sdk = OpenTelemetrySdk.builder().buildAndRegisterGlobal()) {
+            VikingKnowledgebaseWrapper wrapper;
+            if (apiKey) {
+                wrapper = apiKeyTransport(body, span, "application/json");
+            } else {
+                Mockito.doAnswer(
+                                invocation -> {
+                                    span.set(Span.current());
+                                    return new RawResponse(body, 0, null);
+                                })
+                        .when(vikingKnowledgebaseWrapper)
+                        .json(anyString(), isNull(), anyString());
+                wrapper = vikingKnowledgebaseWrapper;
+            }
+            var hits = wrapper.searchKnowledge("fixture", "q", 5, null, true, 3);
+            assertEquals(5, hits.size());
+            assertEquals("first", hits.get(0).getContent());
+            assertEquals("0", hits.get(0).getMetadata().get("score"));
+            assertFalse(hits.get(0).getMetadata().containsKey("id"));
+            assertFalse(hits.get(1).getMetadata().containsKey("id"));
+            assertEquals("p\uFFFD", hits.get(2).getMetadata().get("id"));
+            assertEquals("bad\uFFFD", hits.get(2).getContent());
+            assertEquals("p\uFFFD", hits.get(3).getMetadata().get("id"));
+            assertEquals("existing", hits.get(4).getMetadata().get("id"));
+            var preview =
+                    JSONUtil.parseJson(
+                                    ((ReadableSpan) span.get())
+                                            .toSpanData()
+                                            .getAttributes()
+                                            .get(
+                                                    AttributeKey.stringKey(
+                                                            "veadk.knowledge.viking.response")))
+                            .path("result_list");
+            assertEquals(5, preview.size());
+            assertFalse(preview.get(0).has("point_id"));
+            assertFalse(preview.get(1).has("point_id"));
+            assertEquals("p\uFFFD", preview.get(2).path("point_id").textValue());
+            assertEquals("p\uFFFD", preview.get(3).path("point_id").textValue());
+            assertFalse(preview.get(4).has("point_id"));
+        } finally {
+            GlobalOpenTelemetry.resetForTest();
+        }
+    }
 
-        var hits = vikingKnowledgebaseWrapper.searchKnowledge("fixture", "q", 5, null, true, 3);
-        assertEquals(5, hits.size());
-        assertEquals("first", hits.get(0).getContent());
-        assertEquals("0", hits.get(0).getMetadata().get("score"));
-        assertFalse(hits.get(0).getMetadata().containsKey("id"));
-        assertFalse(hits.get(1).getMetadata().containsKey("id"));
-        assertEquals("p\uFFFD", hits.get(2).getMetadata().get("id"));
-        assertEquals("bad\uFFFD", hits.get(2).getContent());
-        assertEquals("p\uFFFD", hits.get(3).getMetadata().get("id"));
-        assertEquals("existing", hits.get(4).getMetadata().get("id"));
+    @Test
+    void apiKeySearchStillHonorsDeclaredResponseCharset() throws Exception {
+        byte[] body =
+                """
+                {"data":{"result_list":[{"content":"café","point_id":"résumé"}]}}
+                """
+                        .getBytes(StandardCharsets.ISO_8859_1);
+        var wrapper =
+                apiKeyTransport(
+                        body, new AtomicReference<>(), "application/json; charset=ISO-8859-1");
+        var hit = wrapper.searchKnowledge("fixture", "q", 1, null, true, 3).get(0);
+        assertEquals("café", hit.getContent());
+        assertEquals("résumé", hit.getMetadata().get("id"));
+    }
+
+    // Feed bytes through the JDK body handler chosen by the real API key transport.
+    private VikingKnowledgebaseWrapper apiKeyTransport(
+            byte[] body, AtomicReference<Span> span, String contentType) throws Exception {
+        var client = Mockito.mock(HttpClient.class);
+        when(client.send(Mockito.any(HttpRequest.class), Mockito.any()))
+                .thenAnswer(
+                        invocation -> {
+                            span.set(Span.current());
+                            HttpResponse.BodyHandler<?> handler = invocation.getArgument(1);
+                            var info = Mockito.mock(HttpResponse.ResponseInfo.class);
+                            var headers =
+                                    HttpHeaders.of(
+                                            Collections.singletonMap(
+                                                    "Content-Type", List.of(contentType)),
+                                            (k, v) -> true);
+                            when(info.headers()).thenReturn(headers);
+                            var subscriber = handler.apply(info);
+                            subscriber.onSubscribe(Mockito.mock(Flow.Subscription.class));
+                            subscriber.onNext(List.of(ByteBuffer.wrap(body)));
+                            subscriber.onComplete();
+                            var response = Mockito.mock(HttpResponse.class);
+                            when(response.statusCode()).thenReturn(200);
+                            when(response.headers()).thenReturn(headers);
+                            when(response.body())
+                                    .thenReturn(subscriber.getBody().toCompletableFuture().join());
+                            return response;
+                        });
+        try (var factory = Mockito.mockStatic(HttpClient.class)) {
+            factory.when(HttpClient::newHttpClient).thenReturn(client);
+            return new VikingKnowledgebaseWrapper(null, null, "api-key");
+        }
     }
 
     @Test

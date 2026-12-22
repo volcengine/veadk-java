@@ -396,9 +396,9 @@ Replacing all hits with new cache entries can produce a successful retrieval.
 
 Viking keeps metadata as
 `Map<String, String>` and fills missing `id` and `score` from `point_id` and
-the original score, including zero. Existing metadata wins. An AK/SK response
-with malformed UTF-8 in a point ID does not supply a new ID. A literal
-replacement character (U+FFFD) encoded in valid UTF-8 is preserved. A valid numeric
+the original score, including zero. Existing metadata wins. Both API key and
+AK/SK requests skip invalid UTF-8 point IDs and preserve a literal
+replacement character (U+FFFD) encoded in valid UTF-8. A valid numeric
 score is represented as a number in the document preview.
 
 ### Content and privacy
@@ -415,9 +415,20 @@ knowledge spans omit previews after a Viking error.
 `gen_ai.retrieval.documents` is a JSON string with up to 20 hits sharing
 1,024 characters of text. IDs longer than 256 characters are omitted.
 `veadk.knowledge.viking.request` and `veadk.knowledge.viking.response` contain
-bounded JSON summaries. The client histogram includes the collection name
-(`gen_ai.knowledge.collection`) even with previews off. Avoid sensitive
-collection names or filter this dimension in a metric view before export.
+bounded JSON summaries.
+
+Avoid sensitive collection names. Even with previews off, the Viking client
+span and the `knowledge.client.operation.duration` histogram include
+`gen_ai.knowledge.collection`. Removing it requires changes to both export pipelines.
+
+- Drop the attribute from the client span in your trace pipeline.
+- Filter it out of **every** metric view matching the histogram. With
+  OpenTelemetry Java SDK 1.62.0, the default trace-based exemplar filter
+  can still retain the name in a sampled exemplar's `filteredAttributes`.
+  Also call `setExemplarFilter(ExemplarFilter.alwaysOff())` on the
+  `SdkMeterProviderBuilder` before building the provider (disables exemplars
+  for that provider), or remove the attribute from exemplars in your
+  metrics export pipeline.
 
 ## Run the Project Examples
 

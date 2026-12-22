@@ -359,7 +359,7 @@ export MODEL_AGENT_API_KEY="<your-ark-api-key>"
 
 Viking 保持元数据的 `Map<String, String>` 类型，
 根据 `point_id` 和原始分数补入缺失的 `id` 和 `score`，包括零分。已有元数据优先。
-AK/SK 响应中的文档 ID 若含非法 UTF-8 字节，不补入该 ID。合法编码的替换字符（U+FFFD）会保留。
+使用 API Key 或 AK/SK 时，若 `point_id` 含非法 UTF-8 字节，则不补入该 ID。合法编码的替换字符（U+FFFD）会保留。
 可解析为有效数字的分数在文档预览中以数值表示。
 
 ### 正文与隐私
@@ -373,8 +373,16 @@ ADK 仍可能在工具和模型 Span 中记录返回给应用的文档。
 `gen_ai.retrieval.query.text` 最多保留 1,024 个字符。`gen_ai.retrieval.documents` 为 JSON 字符串，
 最多包含 20 条命中，正文合计最多 1,024 个字符。超过 256 个字符的标识符会被省略。
 `veadk.knowledge.viking.request` 和 `veadk.knowledge.viking.response` 记录有长度限制的 JSON 摘要。
-关闭预览后，客户端直方图仍包含集合名（`gen_ai.knowledge.collection`）。
-请避免在集合名中使用敏感信息，或在导出前通过指标视图过滤这个维度。
+
+请避免在集合名中使用敏感信息。即使关闭预览，Viking 客户端 Span 和
+`knowledge.client.operation.duration` 直方图仍包含集合名（`gen_ai.knowledge.collection`）。
+如需在导出前移除集合名，请同时处理链路和指标。
+
+- 在链路导出流程中移除客户端 Span 的集合名属性。
+- 在匹配该直方图的**所有**指标视图中排除集合名。OpenTelemetry Java SDK 1.62.0
+  默认按链路采样状态记录 exemplar，采样后仍可能在 exemplar 的 `filteredAttributes` 中保留集合名。
+  还需在构建前对 `SdkMeterProviderBuilder` 调用 `setExemplarFilter(ExemplarFilter.alwaysOff())`，
+  关闭该 provider 的所有 exemplar，或在指标导出流程中移除 exemplar 中的集合名属性。
 
 ## 运行项目示例
 
