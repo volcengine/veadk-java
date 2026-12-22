@@ -361,6 +361,189 @@ Example setup (macOS / Linux):
 export MODEL_AGENT_API_KEY="<your-ark-api-key>"
 ```
 
+## Knowledge base retrieval
+
+| What is measured | Span | Duration histogram (seconds) |
+| --- | --- | --- |
+| One logical search, including any client time | `retrieval` (INTERNAL) | `gen_ai.retrieval.duration` |
+| One Viking search request | `knowledge_search_knowledge` (CLIENT) | `knowledge.client.operation.duration` |
+
+Use `KnowledgeBase.search`, `searchAsync` or `searchKnowledgebase` for the outer
+span. Creating a `Single` performs no search. Each subscription, including a
+retry, measures its own execution. The current context at execution supplies
+the parent span and baggage. Reusing a cold `Single` does not reuse its
+creator's trace. Plain `subscribeOn` does not propagate the subscribing
+thread's context. For an existing executor, use
+`Schedulers.from(Context.taskWrapping(executor))` to propagate it.
+
+Disposing a subscription cancels active observations in its execution
+context, including nested searches. Creating a cold search inside another
+request does not give that request control of independent subscriptions.
+Export runs asynchronously with the cancellation timestamp. A blocking
+backend that ignores interruption may finish later. Disposed subscriptions
+discard the late result before converting the tool response. The span and
+duration clocks start before sampling. On success or failure the span ends
+at its start time plus the same monotonic duration recorded in the histogram,
+even when the SDK clock has an offset. If cancellation occurs during sampling
+or span initialization, the span ends once initialization completes, using
+the original cancellation time.
+
+Retrieval telemetry follows the returned hits. An earlier failed request does
+not determine the outcome of an independent cache fallback.
+
+| Outcome | Retrieval span | Duration histogram |
+| --- | --- | --- |
+| Confirmed success | `veadk.retrieval.result_count`, including zero, and eligible previews | No error or unknown label |
+| Confirmed failure | ERROR and `error.type`, no count or previews | `error.type` |
+| Unknown | UNSET and `veadk.retrieval.outcome=unknown`, no error, count or previews | `veadk.retrieval.outcome=unknown` |
+
+Count unknown results only for latency. Exclude them from both successes and
+failures. One confirmed rejected hit anywhere in the returned batch makes
+the retrieval fail. A clean prefix of 20 hits cannot certify the rest.
+A search inspects up to 20 hits already in memory for its preview. Telemetry
+never fetches a page to classify a custom list. Without
+sufficient provenance, an opaque list or an unchecked tail is unknown.
+A synchronous null result is also unknown. The asynchronous API still rejects
+null with `NullPointerException`. Making the tool's immutable copy preserves
+uncertainty, even for an empty result. If that copy encounters a rejected hit,
+the whole result fails without a second read.
+
+The tool's immutable list fixes membership and order. It shares the original
+`KnowledgebaseEntry` objects with the backend result. Later evidence about a
+shared hit leaves the saved batch record, finished spans and exported metrics
+unchanged. When a **new retrieval** returns the same list, `search`,
+`searchAsync` and `searchKnowledgebase` check the latest provenance of up to
+64 in-memory hits.
+
+Guava's `ImmutableList.copyOf` can return the backend cache itself. Calling
+`independent` again on that cache preserves the first tool call's record and
+the limit on rechecking shared hits. If `forward` receives the same snapshot
+as both arguments, it adds no evidence. Forwarding a different source can
+still make a subsequent retrieval unknown or confirm a rejection.
+
+The preview still contains at most 20 hits. A change to hit 21 can therefore
+suppress the query, preview and count even though that hit never appears in
+the preview. Beyond 64 hits, a previous count alone cannot certify the tail.
+Reusing such a snapshot yields an unknown outcome unless a rejection is
+confirmed. When building a fresh result, carry any known rejection from a
+retained hit beyond that limit with `forward`, as described below.
+
+For example, a tool call can succeed with one hit. If an adapter later uses
+`KnowledgeTelemetry.forward` to pass an opaque source to a full view of the
+original list, that hit becomes unknown unless it already has its own evidence.
+Reusing the tool copy then records the duration with
+`veadk.retrieval.outcome=unknown` and omits the query, documents and count.
+A confirmed rejection makes the new retrieval fail. A verified independent
+cache hit remains successful.
+
+Known Viking failures include requests that return an empty list. An empty
+response body, a non-object root, `data` or hit, or a non-null `result_list`
+of the wrong type records `VikingInvalidResponse` without changing the result.
+
+### Custom retrieval adapters
+
+Use `com.volcengine.veadk.knowledgebase.KnowledgeTelemetry` while building the
+result. Provenance follows object identity across threads and stays out of
+user metadata and serialized entries. Use a fresh list for each composition.
+
+- Preserve the original hit objects when possible. When rebuilding an entry,
+  use `KnowledgeTelemetry.forwardHit(original, rebuilt)` during conversion.
+  For a one-to-one conversion of an entire list, use
+  `KnowledgeTelemetry.mapHits(source, mapper)`. It builds an immutable list
+  and carries provenance during the business read, as the Viking backend does.
+  A nonempty opaque list can be confirmed successful when every mapped hit
+  has independent evidence of success. A rejected hit takes precedence.
+  An opaque list with no evidence stays unknown, including when it is empty.
+- For a reorder, return `KnowledgeTelemetry.forward(source, reordered)`.
+  Use an immutable destination or `mutableResults()`. For batches of up to
+  64 in-memory hits, `forward` matches each output to a distinct source
+  occurrence by identity or a live chain of `forwardHit` conversions.
+  The order of the outputs does not affect the match. Extra or unmatched
+  hits leave the batch unknown, even in a short list. Only a literal null
+  matches a null member. A missing or expired link cannot match it. Larger reorders
+  without existing proof are unknown. Telemetry does not scan both lists
+  or build an unbounded identity map to verify them.
+  Pass only sources actually retained. If a known rejected hit survives at
+  position 21, `KnowledgeTelemetry.forward(List.of(retainedHit), reordered)`
+  passes that evidence without reading the next page. After filtering, omit
+  discarded sources and carry only the retained hits' provenance.
+- When combining sources into one fresh output, call `forward` for each
+  retained source. A rejection determines the batch outcome in either order.
+  Unverified hits from an unknown source remain unknown if selected later.
+  This preserves the separate evidence of rejected hits and verified cache hits.
+  For lazy outputs or hits beyond the 64-hit limit, carry the provenance of
+  each selected hit during assembly as described below.
+- When filtering an unknown batch, keep its provenance on unverified hits.
+  For a hit the adapter read from an opaque list or beyond the inspected
+  prefix, use `KnowledgeTelemetry.forward(parent, List.of(retainedHit))`
+  before rebuilding it with `forwardHit`. This also applies to custom records
+  and deserialized Viking hits. Converting an unregistered object does not
+  establish success, even when the original appears in the first 20 hits.
+  Mark an independently obtained cache hit with
+  `KnowledgeTelemetry.independentHit(hit)` before mixing it in. This preserves
+  its individual provenance even beyond the 64-hit registration limit.
+- For a complete independent replacement, return
+  `KnowledgeTelemetry.independent(cacheResults, knownCount)` using a count
+  already available to the adapter. Lazy documents stay unread. For large
+  in-memory results, use an immutable list or build the result with
+  `KnowledgeTelemetry.mutableResults()` and call `independent` after filling it.
+  An ordinary mutable list cannot prove that its tail is unchanged.
+- A full `subList(0, size())` of a `mutableResults()` list or its view
+  shares the parent's batch evidence, even if created before `forward`.
+  Nested full views use the same registration. Creating a full view or
+  forwarding the same evidence to it leaves the edit history intact.
+  Partial ranges keep their own evidence.
+  Inserting or removing members invalidates that evidence for the list and
+  affected views. A filter that removes nothing leaves it intact.
+  Replacements through the root or any overlapping view invalidate evidence
+  for the affected range even if the size stays the same.
+  For a nonempty view, telemetry can check up to 64 root edits since
+  registration. Beyond that window it discards the batch evidence. An empty
+  view cannot be affected by `set`, so it retains its success, failure or
+  unknown outcome until a structural edit, even after more than 64 replacements.
+  When evidence expires, telemetry checks up to 64 remaining hits already in
+  memory. A valid batch can certify a null member. During individual checks
+  a null member has no proof of its own, so the outcome stays unknown unless
+  a rejection is confirmed. An unverified tail also stays unknown. Content
+  previews are limited to 20 hits on success.
+
+Viking keeps metadata as
+`Map<String, String>` and fills missing `id` and `score` from `point_id` and
+the original score, including zero. Existing metadata wins. Both API key and
+AK/SK requests omit point IDs corrupted during decoding from the new metadata
+and preview fields. API key requests honor the response charset. A valid
+literal or JSON-escaped replacement character (U+FFFD) is preserved. A numeric
+score is represented as a number in the document preview.
+
+### Content and privacy
+
+Both layers follow ADK's message capture setting. With tracing enabled,
+successful searches include query and result previews by default. Set
+`ADK_CAPTURE_MESSAGE_CONTENT_IN_SPANS=false` before starting the JVM to
+disable previews and ADK tool and model message capture. Duration metrics
+and confirmed success counts remain available. When capture is enabled,
+ADK may record returned documents in tool and model spans even when
+knowledge spans omit previews after a Viking error.
+
+`gen_ai.retrieval.query.text` contains up to 1,024 characters.
+`gen_ai.retrieval.documents` is a JSON string with up to 20 hits sharing
+1,024 characters of text. IDs longer than 256 characters are omitted.
+`veadk.knowledge.viking.request` and `veadk.knowledge.viking.response` contain
+bounded JSON summaries.
+
+Avoid sensitive collection names. Even with previews off, the Viking client
+span and the `knowledge.client.operation.duration` histogram include
+`gen_ai.knowledge.collection`. Removing it requires changes to both export pipelines.
+
+- Drop the attribute from the client span in your trace pipeline.
+- Filter it out of **every** metric view matching the histogram. With
+  OpenTelemetry Java SDK 1.62.0, the default trace-based exemplar filter
+  can still retain the name in a sampled exemplar's `filteredAttributes`.
+  Also call `setExemplarFilter(ExemplarFilter.alwaysOff())` on the
+  `SdkMeterProviderBuilder` before building the provider (disables exemplars
+  for that provider), or remove the attribute from exemplars in your
+  metrics export pipeline.
+
 ## Run the Project Examples
 
 ### Build the Project

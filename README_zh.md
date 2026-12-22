@@ -332,6 +332,131 @@ Ark OpenAPI fallback 需要：
 export MODEL_AGENT_API_KEY="<your-ark-api-key>"
 ```
 
+## 知识库检索
+
+| 观测范围 | Span | 耗时直方图（秒） |
+| --- | --- | --- |
+| 一次完整检索，包含客户端耗时 | `retrieval`（INTERNAL） | `gen_ai.retrieval.duration` |
+| 一次 Viking 搜索请求 | `knowledge_search_knowledge`（CLIENT） | `knowledge.client.operation.duration` |
+
+通过 `KnowledgeBase.search`、`searchAsync` 或 `searchKnowledgebase` 记录外层 Span。
+创建 `Single` 时不发起检索，每次订阅（包括重试）按实际执行单独计量。
+父 Span 和 Baggage 取自执行时的上下文。复用冷 `Single` 时不会沿用创建它的线程当时的链路。
+普通 `subscribeOn` 不会自动传递订阅线程的上下文。已有线程池时，可使用
+`Schedulers.from(Context.taskWrapping(executor))` 显式传递。
+
+取消订阅会结束其执行上下文中仍在进行的观测，包括嵌套检索。
+创建冷查询的请求被取消时，不影响其他请求独立发起的订阅。
+遥测按取消时刻异步导出。如果阻塞的后端忽略中断，请求仍可能在取消后返回。
+已取消的订阅会在转换工具响应前丢弃迟到结果。Span 和耗时指标都从采样前开始计时。
+成功或异常结束时，Span 的结束时间等于起点加上直方图记录的同一段单调时钟耗时，
+即使 SDK 的时钟有偏移也保持一致。如果在采样或初始化期间取消，客户端 Span 会在初始化完成后按原取消时刻结束。
+
+外层检索按实际返回的命中判定结果。即使先前请求失败，独立的缓存兜底仍可成功。
+
+| 结果 | 检索 Span | 耗时直方图 |
+| --- | --- | --- |
+| 确认成功 | 记录 `veadk.retrieval.result_count`（包括零）及允许采集的预览 | 无错误或未知标签 |
+| 确认失败 | 状态为 ERROR，记录 `error.type`，省略命中数和预览 | `error.type` |
+| 未知 | 状态为 UNSET，记录 `veadk.retrieval.outcome=unknown`，省略错误、命中数和预览 | `veadk.retrieval.outcome=unknown` |
+
+未知结果只统计耗时，不计入成功或失败。只要确认返回列表中有一条被拒绝的命中，整批就记为失败。
+仅凭前 20 条正常不能判定整批成功。检索预览最多检查内存中的 20 条现有命中，不会为判断结果
+读取自定义列表的分页数据。若无法确认自定义列表或剩余命中的来源，结果记为未知。
+同步检索返回 null 时也记为未知，异步接口仍以 `NullPointerException` 报错。
+工具制作不可变副本时保留未知状态，包括空结果。如果复制时遇到被拒命中，整批记为失败，无需再次读取。
+
+工具返回的不可变列表固定了成员及其顺序，列表中的 `KnowledgebaseEntry` 对象仍与后端结果共享。
+共享命中的来源信息发生变化时，原副本保存的批次记录、已结束的 Span 和已导出的指标保持不变。
+**再次检索**返回同一份副本时，`search`、`searchAsync` 和 `searchKnowledgebase` 都会核验内存中
+最多 64 条命中的最新来源。
+
+Guava 的 `ImmutableList.copyOf` 可能直接返回后端缓存列表。对该缓存再次调用 `independent` 时，
+首次工具调用的批次记录和共享命中的核验上限都保持不变。若 `forward` 两个参数是同一份工具副本，
+此次转发不会增加来源信息。转发其他来源时，新增的凭据仍可使后续检索记为未知或确认失败。
+
+正文预览仍限前 20 条。第 21 条命中虽然不会出现在预览里，其来源变化仍可能使本次检索省略查询、预览和命中数。
+副本超过 64 条时，仅凭历史计数无法确认尾部命中的当前来源。再次使用该副本时，除非已确认存在被拒命中，
+否则结果记为未知。组装新结果时，若已知保留了核验范围外的被拒命中，请按下文说明用 `forward` 传递其来源。
+
+例如，工具首次检索成功并返回一条命中。若适配器随后用 `KnowledgeTelemetry.forward` 将不透明来源
+转发给原列表的完整视图，缺少独立凭据的共享命中会变为未知。此时复用工具副本的新检索只记带
+`veadk.retrieval.outcome=unknown` 标签的耗时，省略查询、文档和命中数。若确认命中被拒，新检索记为失败。
+已确认来自独立缓存的命中仍记为成功。
+
+现有 API 返回空列表的已知 Viking 错误也按失败记录。响应体为空，根节点、`data` 或命中项不是对象，
+或 `result_list` 既非 null 也非数组时，记录 `VikingInvalidResponse`，返回的列表保持不变。
+
+### 自定义检索适配器
+
+构造结果时使用 `com.volcengine.veadk.knowledgebase.KnowledgeTelemetry` 传递来源。
+来源按对象身份跨线程保留，不写入用户元数据或序列化结果。每次组合结果时请使用新列表。
+
+- 尽量保留原命中对象。重建条目时，在转换处调用 `KnowledgeTelemetry.forwardHit(original, rebuilt)`。
+  如果需要对整批命中做一对一转换，可像 Viking 后端一样使用 `KnowledgeTelemetry.mapHits(source, mapper)`，
+  在业务读取时传递来源并生成不可变列表。对于非空的不透明列表，若每条转换后的命中都有独立的
+  成功凭据，整批可确认成功。被拒命中优先判定为失败。没有凭据的不透明列表仍记为未知，包括空列表。
+- 重排时返回 `KnowledgeTelemetry.forward(source, reordered)`，只传入实际保留的来源。
+  目标可使用不可变列表或 `mutableResults()`。对于不超过 64 项的内存批次，`forward` 按对象身份或
+  仍有效的 `forwardHit` 转换链进行整体匹配，每个来源位置只能使用一次，结果与目标排列顺序无关。
+  即使是短列表，若有多余或无法匹配的命中，整批也记为未知。只有真实的 null 元素才能匹配原列表的 null，
+  缺失或已失效的映射不能代替它。更大批次的重排若无现成凭据则记为未知，遥测不会为核验而遍历
+  两个大列表或建立大小不受限的身份映射。
+  若已知第 21 条是被拒的原始命中，可用 `KnowledgeTelemetry.forward(List.of(retainedHit), reordered)`
+  传递这一信息，无需读取下一页。过滤后只传递保留项的来源，避免把已丢弃的错误传给缓存条目。
+- 将多份来源合到同一个新列表时，对每份保留的来源分别调用 `forward`。只要有被拒命中，无论调用顺序
+  如何，整批都记为失败。之后单独筛出未知来源中未经确认的条目时，这些条目仍记为未知。被拒命中和
+  已确认的独立缓存各自保留原有凭据。对于惰性输出或超过 64 项核验范围的命中，请在构造结果时按下文
+  的方法逐项传递来源。
+- 过滤未知批次时，未能确认来源的条目仍应保留原批次的未知状态。若适配器从不透明列表或检查范围外
+  取到了这样的条目，先用 `KnowledgeTelemetry.forward(parent, List.of(retainedHit))` 传递来源，
+  再用 `forwardHit` 重建。自定义 record 和反序列化的 Viking 命中也适用。即使原件出现在前 20 项中，
+  转换未登记的对象也不能证明成功。将已确认独立的缓存项混入前，调用 `KnowledgeTelemetry.independentHit(hit)`
+  逐项标记。即使超出批次登记的前 64 项，这些命中也能保留独立来源。
+- 结果全部由独立缓存替换时，用已有的命中数返回
+  `KnowledgeTelemetry.independent(cacheResults, knownCount)`，无需加载惰性文档。
+  对于较长的内存列表，可使用不可变列表，或用 `KnowledgeTelemetry.mutableResults()` 创建可变列表，
+  填充完成后再调用 `independent`。普通可变列表无法证明尾部没有被替换。
+- 对 `mutableResults()` 创建的列表或其视图调用 `subList(0, size())` 时，即使先创建完整子视图再调用
+  `forward`，子视图也与父列表共享批次凭据。嵌套的完整视图沿用同一登记。
+  创建完整视图或向它转发同一份凭据都不会重置编辑历史。
+  部分范围的视图各自保留凭据。
+  增删成员会使列表和受影响视图的凭据失效，过滤时若没有删除任何成员，凭据继续有效。
+  即使长度不变，通过根列表或重叠视图替换成员也会使受影响范围的凭据失效。
+  对于非空视图，遥测最多回查自登记起的 64 次根列表编辑，超过此范围会丢弃原批次凭据。
+  空视图没有可被 `set` 替换的成员，因此只要没有发生结构性修改，即使替换超过 64 次，
+  也会保留原有的成功、失败或未知状态。凭据失效后，遥测最多核验已在内存中的 64 个剩余成员。
+  有效的批次凭据可覆盖 null 成员。逐项核验时，null 没有独立凭据，除非确认存在被拒命中，
+  否则结果记为未知。无法确认的尾部也记为未知。仅在成功时采集正文预览，最多预览 20 条。
+
+Viking 保持元数据的 `Map<String, String>` 类型，
+根据 `point_id` 和原始分数补入缺失的 `id` 和 `score`，包括零分。已有元数据优先。
+使用 API Key 或 AK/SK 时，若 `point_id` 在解码时发生替换，则不补入该 ID，也不在预览中记录它。
+API Key 响应按声明的字符集解码。合法编码或经 JSON 转义的替换字符（U+FFFD）会保留。
+可解析为有效数字的分数在文档预览中以数值表示。
+
+### 正文与隐私
+
+两层埋点沿用 ADK 的消息采集开关。启用追踪后，成功的检索默认包含查询和结果预览。
+在启动 JVM 前设置 `ADK_CAPTURE_MESSAGE_CONTENT_IN_SPANS=false`，可同时关闭检索预览
+和 ADK 工具及模型的消息正文采集。耗时指标和成功检索的命中数仍会保留。
+开启正文采集时，即使知识库 Span 在 Viking 报错后省略了预览，
+ADK 仍可能在工具和模型 Span 中记录返回给应用的文档。
+
+`gen_ai.retrieval.query.text` 最多保留 1,024 个字符。`gen_ai.retrieval.documents` 为 JSON 字符串，
+最多包含 20 条命中，正文合计最多 1,024 个字符。超过 256 个字符的标识符会被省略。
+`veadk.knowledge.viking.request` 和 `veadk.knowledge.viking.response` 记录有长度限制的 JSON 摘要。
+
+请避免在集合名中使用敏感信息。即使关闭预览，Viking 客户端 Span 和
+`knowledge.client.operation.duration` 直方图仍包含集合名（`gen_ai.knowledge.collection`）。
+如需在导出前移除集合名，请同时处理链路和指标。
+
+- 在链路导出流程中移除客户端 Span 的集合名属性。
+- 在匹配该直方图的**所有**指标视图中排除集合名。OpenTelemetry Java SDK 1.62.0
+  默认按链路采样状态记录 exemplar，采样后仍可能在 exemplar 的 `filteredAttributes` 中保留集合名。
+  还需在构建前对 `SdkMeterProviderBuilder` 调用 `setExemplarFilter(ExemplarFilter.alwaysOff())`，
+  关闭该 provider 的所有 exemplar，或在指标导出流程中移除 exemplar 中的集合名属性。
+
 ## 运行项目示例
 
 ### 构建项目

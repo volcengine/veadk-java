@@ -15,11 +15,17 @@
  */
 package com.volcengine.veadk.knowledgebase;
 
+import java.lang.ref.WeakReference;
 import java.util.Map;
 
 public class KnowledgebaseEntry {
     private String content;
     private Map<String, String> metadata;
+
+    // Per-hit provenance survives filtering and DTO conversion, outside user data.
+    transient volatile FailureTracker.Outcome retrievalOrigin;
+    // A converted hit can prove membership in a reorder while its source exists.
+    transient WeakReference<Object> convertedFrom;
 
     public KnowledgebaseEntry(String content, Map<String, String> metadata) {
         this.content = content;

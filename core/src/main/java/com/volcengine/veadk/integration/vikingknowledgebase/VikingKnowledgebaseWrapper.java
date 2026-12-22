@@ -16,6 +16,7 @@
 package com.volcengine.veadk.integration.vikingknowledgebase;
 
 import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.volcengine.error.SdkError;
 import com.volcengine.helper.Const;
 import com.volcengine.model.ApiInfo;
@@ -23,6 +24,7 @@ import com.volcengine.model.Credentials;
 import com.volcengine.model.ServiceInfo;
 import com.volcengine.model.response.RawResponse;
 import com.volcengine.service.BaseServiceImpl;
+import com.volcengine.veadk.knowledgebase.KnowledgeTelemetry;
 import com.volcengine.veadk.utils.EnvUtil;
 import com.volcengine.veadk.utils.JSONUtil;
 import java.io.IOException;
@@ -30,6 +32,10 @@ import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse.BodyHandlers;
+import java.nio.ByteBuffer;
+import java.nio.charset.Charset;
+import java.nio.charset.CodingErrorAction;
+import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -39,6 +45,8 @@ import java.util.List;
 import java.util.Map;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.http.Header;
+import org.apache.http.ParseException;
+import org.apache.http.entity.ContentType;
 import org.apache.http.message.BasicHeader;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -265,6 +273,7 @@ public class VikingKnowledgebaseWrapper extends BaseServiceImpl {
             Map<String, String> metadata,
             boolean rerank,
             int chunkDiffusionCount) {
+        var observation = KnowledgeTelemetry.viking(collectionName, query, topK);
         try {
             Map<String, Object> body = new HashMap<>();
             body.put("name", collectionName);
@@ -302,20 +311,39 @@ public class VikingKnowledgebaseWrapper extends BaseServiceImpl {
                         "SearchKnowledge failed, path:{}, status:{}",
                         SEARCH_KNOWLEDGE_PATH,
                         response.statusCode());
-                return Collections.emptyList();
+                int status = response.statusCode();
+                observation.failed(
+                        status >= 400 && status < 600
+                                ? Integer.toString(status)
+                                : "VikingSdkError");
+                // A distinct empty array-backed list keeps sort and removeIf as no-ops while
+                // preserving each failed request's identity for the enclosing retrieval.
+                return observation.outcome(Arrays.asList());
             }
 
-            log.debug(
-                    "SearchKnowledge request:{}, raw response:{}",
-                    bodyStr,
-                    JSONUtil.parseJson(response.body()));
+            JsonNode rootNode = response.parseBody();
+            JsonNode code = rootNode.path("code");
+            if ((code.isNumber() && code.doubleValue() != 0)
+                    || (code.isTextual() && !"0".equals(code.textValue()))) {
+                // Preserve the SDK's result while attributing a rejected business request.
+                observation.failed("VikingBusinessError");
+            }
+            JsonNode data = rootNode.path("data");
+            JsonNode resultList = data.path("result_list");
 
-            JsonNode rootNode = JSONUtil.parseJson(response.body());
-            JsonNode resultList = rootNode.path("data").path("result_list");
-
-            List<KnowledgebaseEntry> entries = new ArrayList<>();
-            if (!resultList.isMissingNode() && !resultList.isNull() && resultList.isArray()) {
+            // Jackson returns a missing node for an empty body. Preserve the empty list for
+            // callers, but do not report malformed responses as successful zero-hit searches.
+            if (!rootNode.isObject()
+                    || (!data.isMissingNode() && !data.isObject())
+                    || (!resultList.isMissingNode()
+                            && !resultList.isNull()
+                            && !resultList.isArray())) {
+                observation.failed("VikingInvalidResponse");
+            }
+            List<KnowledgebaseEntry> entries = KnowledgeTelemetry.mutableResults();
+            if (resultList.isArray()) {
                 for (JsonNode result : resultList) {
+                    if (!result.isObject()) observation.failed("VikingInvalidResponse");
                     String content = result.path("content").asText("");
                     JsonNode docMetaRawStr = result.path("doc_info").path("doc_meta");
                     Map<String, String> entryMetadata = new HashMap<>();
@@ -331,20 +359,40 @@ public class VikingKnowledgebaseWrapper extends BaseServiceImpl {
                             }
                         }
                     }
-                    entries.add(new KnowledgebaseEntry(content, entryMetadata));
+                    String pointId = result.path("point_id").textValue();
+                    if (pointId != null
+                            && !pointId.isBlank()
+                            && StandardCharsets.UTF_8.newEncoder().canEncode(pointId)) {
+                        entryMetadata.putIfAbsent("id", pointId);
+                    }
+                    JsonNode score = result.path("score");
+                    if (score.isNumber() && Double.isFinite(score.doubleValue())) {
+                        entryMetadata.putIfAbsent("score", score.asText());
+                    }
+                    entries.add(observation.hit(new KnowledgebaseEntry(content, entryMetadata)));
                 }
             }
-            return entries;
+            observation.response(resultList);
+            return observation.outcome(entries);
         } catch (IOException e) {
             log.error("searchKnowledge failed", e);
-            return Collections.emptyList();
+            observation.failed(e.getClass().getSimpleName());
+            return observation.outcome(Arrays.asList());
+        } catch (RuntimeException | Error e) {
+            observation.failed(e.getClass().getSimpleName());
+            throw e;
+        } finally {
+            observation.close();
         }
     }
 
     private VikingHttpResponse postWithAkSk(String action, String bodyStr) throws IOException {
         RawResponse response = json(action, null, bodyStr);
-        String body = response.getData() == null ? "" : new String(response.getData());
-        return new VikingHttpResponse(response.getCode(), body);
+        byte[] data = response.getData();
+        int status = response.getCode();
+        if (status != SdkError.SUCCESS.getNumber() && response.getHttpCode() >= 400)
+            status = response.getHttpCode();
+        return new VikingHttpResponse(status, data, StandardCharsets.UTF_8);
     }
 
     private VikingHttpResponse postWithApiKey(String path, String bodyStr) throws IOException {
@@ -371,10 +419,21 @@ public class VikingKnowledgebaseWrapper extends BaseServiceImpl {
     static class VikingHttpResponse {
         private final int statusCode;
         private final String body;
+        private final byte[] rawBody;
+        private final Charset charset;
 
         VikingHttpResponse(int statusCode, String body) {
             this.statusCode = statusCode;
             this.body = body;
+            this.rawBody = null;
+            this.charset = StandardCharsets.UTF_8;
+        }
+
+        private VikingHttpResponse(int statusCode, byte[] data, Charset charset) {
+            this.statusCode = statusCode;
+            this.body = data == null ? "" : new String(data, charset);
+            this.rawBody = data;
+            this.charset = charset;
         }
 
         boolean isSuccess() {
@@ -389,6 +448,32 @@ public class VikingKnowledgebaseWrapper extends BaseServiceImpl {
         String body() {
             return body;
         }
+
+        JsonNode parseBody() throws IOException {
+            JsonNode root = JSONUtil.parseJson(body());
+            JsonNode hits = root.path("data").path("result_list");
+            if (rawBody == null || !hits.isArray() || body.indexOf('\uFFFD') < 0) return root;
+
+            // A literal U+FFFD is a valid ID character. Only an ID whose decoded value
+            // changes with the decoder's replacement character contains malformed bytes.
+            String alternate =
+                    charset.newDecoder()
+                            .onMalformedInput(CodingErrorAction.REPLACE)
+                            .onUnmappableCharacter(CodingErrorAction.REPLACE)
+                            .replaceWith("\uFFFC")
+                            .decode(ByteBuffer.wrap(rawBody))
+                            .toString();
+            if (body.equals(alternate)) return root;
+            JsonNode check = JSONUtil.parseJson(alternate).path("data").path("result_list");
+            for (int i = 0; i < hits.size(); i++) {
+                if (hits.get(i) instanceof ObjectNode hit
+                        && hit.path("point_id").isTextual()
+                        && !hit.path("point_id").equals(check.path(i).path("point_id"))) {
+                    hit.remove("point_id");
+                }
+            }
+            return root;
+        }
     }
 
     private static class JdkVikingHttpTransport implements VikingHttpTransport {
@@ -401,9 +486,21 @@ public class VikingKnowledgebaseWrapper extends BaseServiceImpl {
         @Override
         public VikingHttpResponse send(HttpRequest request)
                 throws IOException, InterruptedException {
-            java.net.http.HttpResponse<String> response =
-                    httpClient.send(request, BodyHandlers.ofString());
-            return new VikingHttpResponse(response.statusCode(), response.body());
+            var response = httpClient.send(request, BodyHandlers.ofByteArray());
+            // Keep the declared charset behavior of BodyHandlers.ofString() while retaining
+            // the original bytes for point ID validation with the same decoder.
+            Charset charset;
+            try {
+                charset =
+                        response.headers()
+                                .firstValue("Content-Type")
+                                .map(ContentType::parse)
+                                .map(ContentType::getCharset)
+                                .orElse(StandardCharsets.UTF_8);
+            } catch (ParseException | IllegalArgumentException ignored) {
+                charset = StandardCharsets.UTF_8;
+            }
+            return new VikingHttpResponse(response.statusCode(), response.body(), charset);
         }
     }
 }

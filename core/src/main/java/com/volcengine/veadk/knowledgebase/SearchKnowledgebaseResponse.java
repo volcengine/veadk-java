@@ -23,7 +23,7 @@ public class SearchKnowledgebaseResponse {
     private ImmutableList<KnowledgebaseEntry> knowledgebaseEntries;
 
     public void setKnowledgebaseEntries(List<KnowledgebaseEntry> knowledgebaseEntries) {
-        this.knowledgebaseEntries = ImmutableList.copyOf(knowledgebaseEntries);
+        this.knowledgebaseEntries = FailureTracker.VIKING.toolCopy(knowledgebaseEntries);
     }
 
     public ImmutableList<KnowledgebaseEntry> getKnowledgebaseEntries() {

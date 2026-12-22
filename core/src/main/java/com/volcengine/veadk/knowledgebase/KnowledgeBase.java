@@ -24,6 +24,7 @@ import io.reactivex.rxjava3.core.Single;
 import java.io.IOException;
 import java.nio.file.Path;
 import java.util.List;
+import java.util.function.Function;
 import org.apache.commons.lang3.StringUtils;
 
 public class KnowledgeBase implements BaseKnowledgebaseService, AutoCloseable {
@@ -69,7 +70,7 @@ public class KnowledgeBase implements BaseKnowledgebaseService, AutoCloseable {
     }
 
     public List<KnowledgebaseEntry> search(String query) throws IOException {
-        return backend.search(query, topK);
+        return Retrieval.sync(backend, query, topK);
     }
 
     public Completable addFromDirectoryAsync(String directory) {
@@ -93,19 +94,20 @@ public class KnowledgeBase implements BaseKnowledgebaseService, AutoCloseable {
     }
 
     public Single<List<KnowledgebaseEntry>> searchAsync(String query) {
-        return Single.fromCallable(() -> backend.search(query, topK));
+        return Retrieval.async(backend, query, topK, Function.identity());
     }
 
     @Override
     public Single<SearchKnowledgebaseResponse> searchKnowledgebase(String query) {
-        return searchAsync(query)
-                .map(
-                        entries -> {
-                            SearchKnowledgebaseResponse response =
-                                    new SearchKnowledgebaseResponse();
-                            response.setKnowledgebaseEntries(entries);
-                            return response;
-                        });
+        return Retrieval.async(
+                backend,
+                query,
+                topK,
+                entries -> {
+                    SearchKnowledgebaseResponse response = new SearchKnowledgebaseResponse();
+                    response.setKnowledgebaseEntries(entries);
+                    return response;
+                });
     }
 
     @Override

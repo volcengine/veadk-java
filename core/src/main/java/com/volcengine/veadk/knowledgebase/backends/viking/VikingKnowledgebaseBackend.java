@@ -16,6 +16,7 @@
 package com.volcengine.veadk.knowledgebase.backends.viking;
 
 import com.volcengine.veadk.integration.vikingknowledgebase.VikingKnowledgebaseWrapper;
+import com.volcengine.veadk.knowledgebase.KnowledgeTelemetry;
 import com.volcengine.veadk.knowledgebase.KnowledgebaseEntry;
 import com.volcengine.veadk.knowledgebase.backends.BaseKnowledgebaseBackend;
 import java.io.IOException;
@@ -83,11 +84,10 @@ public class VikingKnowledgebaseBackend implements BaseKnowledgebaseBackend {
         if (StringUtils.isBlank(query)) {
             return List.of();
         }
-        return wrapper
-                .searchKnowledge(collectionName, query, topK, null, rerank, chunkDiffusionCount)
-                .stream()
-                .map(VikingKnowledgebaseBackend::toKnowledgebaseEntry)
-                .toList();
+        var hits =
+                wrapper.searchKnowledge(
+                        collectionName, query, topK, null, rerank, chunkDiffusionCount);
+        return KnowledgeTelemetry.mapHits(hits, VikingKnowledgebaseBackend::toKnowledgebaseEntry);
     }
 
     private void ensureCollection() {

@@ -15,6 +15,7 @@
  */
 package com.volcengine.veadk.knowledgebase.backends.opensearch;
 
+import com.volcengine.veadk.knowledgebase.KnowledgeTelemetry;
 import com.volcengine.veadk.knowledgebase.KnowledgebaseEntry;
 import dev.langchain4j.data.embedding.Embedding;
 import java.io.IOException;
@@ -25,7 +26,6 @@ import java.security.KeyStore;
 import java.security.SecureRandom;
 import java.security.cert.Certificate;
 import java.security.cert.CertificateFactory;
-import java.util.ArrayList;
 import java.util.Base64;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -149,7 +149,7 @@ class OpensearchSdkVectorStore implements OpensearchVectorStore {
                                                                                         .k(topK))),
                                 Map.class);
 
-        List<KnowledgebaseEntry> entries = new ArrayList<>();
+        List<KnowledgebaseEntry> entries = KnowledgeTelemetry.mutableResults();
         for (Hit<Map> hit : response.hits().hits()) {
             Map<?, ?> source = hit.source();
             if (source == null || source.get("text") == null) {
@@ -160,9 +160,11 @@ class OpensearchSdkVectorStore implements OpensearchVectorStore {
                 metadata = new LinkedHashMap<>(metadata);
                 metadata.put("score", String.valueOf(hit.score()));
             }
-            entries.add(new KnowledgebaseEntry(String.valueOf(source.get("text")), metadata));
+            entries.add(
+                    KnowledgeTelemetry.independentHit(
+                            new KnowledgebaseEntry(String.valueOf(source.get("text")), metadata)));
         }
-        return entries;
+        return KnowledgeTelemetry.independent(entries, entries.size());
     }
 
     @Override
